@@ -707,7 +707,7 @@ class LXMRouter:
                             peer.resolve_identity()
 
                         if peer.identity == None:
-                            if peer in self.static_peers:
+                            if peer.destination_hash in self.static_peers:
                                 RNS.log(f"Attempting to resolve unknown identity for static peer {RNS.prettyhexrep(peer.destination_hash)}", RNS.LOG_NOTICE)
                                 RNS.Transport.await_path(peer.destination_hash, timeout=7.5)
                                 peer.resolve_identity()
@@ -2362,6 +2362,8 @@ class LXMRouter:
             if destination_hash in self.peers:
                 peer = self.peers[destination_hash]
                 if timestamp > peer.peering_timebase:
+                    if peer.identity == None or peer.destination == None:
+                        peer.resolve_identity()
                     peer.alive = True
                     peer.metadata = metadata
                     peer.sync_backoff = 0

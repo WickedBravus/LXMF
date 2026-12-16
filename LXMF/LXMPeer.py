@@ -257,6 +257,9 @@ class LXMPeer:
                         RNS.log(f"Could not update peering key for {self} since its identity could not be recalled", RNS.LOG_ERROR)
                         return False
 
+                if self.destination == None and self.identity != None:
+                    self.destination = RNS.Destination(self.identity, RNS.Destination.OUT, RNS.Destination.SINGLE, APP_NAME, "propagation")
+
                 key_material        = self.identity.hash+self.router.identity.hash
                 peering_key, value  = LXStamper.generate_stamp(key_material, self.peering_cost, expand_rounds=LXStamper.WORKBLOCK_EXPAND_ROUNDS_PEERING)
                 if value >= self.peering_cost:
@@ -308,8 +311,9 @@ class LXMPeer:
             else:
                 if self.identity == None:
                     self.identity = RNS.Identity.recall(self.destination_hash)
-                    if self.identity != None:
-                        self.destination = RNS.Destination(self.identity, RNS.Destination.OUT, RNS.Destination.SINGLE, APP_NAME, "propagation")
+
+                if self.destination == None and self.identity != None:
+                    self.destination = RNS.Destination(self.identity, RNS.Destination.OUT, RNS.Destination.SINGLE, APP_NAME, "propagation")
 
                 if self.destination != None:
                     if len(self.unhandled_messages) == 0:
