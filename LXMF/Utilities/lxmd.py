@@ -38,6 +38,7 @@ import LXMF
 import argparse
 import threading
 import subprocess
+import signal
 import shlex
 import time
 import os
@@ -58,6 +59,7 @@ identity = None
 lxmd_config = None
 message_router = None
 lxmf_destination = None
+reannounce_event = threading.Event()
 active_configuration = {}
 
 last_peer_announce = None
@@ -469,10 +471,37 @@ def program_setup(configdir = None, rnsconfigdir = None, run_pn = False, on_inbo
 
     RNS.log("Started lxmd version {version}".format(version=__version__), RNS.LOG_NOTICE)
 
+    if hasattr(signal, "SIGHUP"):
+        signal.signal(signal.SIGHUP, _handle_sighup)
+
     threading.Thread(target=deferred_start_jobs, daemon=True).start()
 
     while True:
-        time.sleep(1)
+        if reannounce_event.wait(timeout=1.0):
+            _process_reannounce_if_requested()
+
+def _handle_sighup(signum, frame):
+    reannounce_event.set()
+
+def _process_reannounce_if_requested():
+    global last_peer_announce, last_node_announce
+    global message_router, lxmf_destination
+    if not reannounce_event.is_set():
+        return False
+    reannounce_event.clear()
+    try:
+        if message_router != None and lxmf_destination != None:
+            RNS.log("Received SIGHUP, re-announcing LXMF delivery destination", RNS.LOG_NOTICE)
+            message_router.announce(lxmf_destination.hash)
+            last_peer_announce = time.time()
+        if message_router != None and getattr(message_router, "propagation_node", False) and getattr(message_router, "propagation_destination", None) != None:
+            RNS.log("Received SIGHUP, re-announcing LXMF Propagation Node", RNS.LOG_NOTICE)
+            message_router.announce_propagation_node()
+            last_node_announce = time.time()
+        return True
+    except Exception as e:
+        RNS.log("An error occurred while handling SIGHUP re-announce: " + str(e), RNS.LOG_ERROR)
+        return False
 
 def jobs():
     global active_configuration, last_peer_announce, last_node_announce
