@@ -268,7 +268,6 @@ class LXMPeer:
 
     def sync(self):
         RNS.log("Initiating LXMF Propagation Node sync with peer "+RNS.prettyhexrep(self.destination_hash), RNS.LOG_DEBUG)
-        self.last_sync_attempt = time.time()
 
         sync_time_reached = time.time() > self.next_sync_attempt
         stamp_costs_known = self.propagation_stamp_cost != None and self.propagation_stamp_cost_flexibility != None and self.peering_cost != None
@@ -294,6 +293,7 @@ class LXMPeer:
                 RNS.trace_exception(e)
 
         else:
+            self.last_sync_attempt = time.time()
             if not RNS.Transport.has_path(self.destination_hash):
                 RNS.log("No path to peer "+RNS.prettyhexrep(self.destination_hash)+" exists, requesting...", RNS.LOG_DEBUG)
                 self.router.request_path(self.destination_hash)
@@ -420,6 +420,9 @@ class LXMPeer:
 
             elif response == LXMPeer.ERROR_NO_ACCESS:
                 RNS.log("Remote indicated that access was denied, breaking peering", RNS.LOG_VERBOSE)
+                if self.link != None: self.link.teardown()
+                self.link  = None
+                self.state = LXMPeer.IDLE
                 self.router.unpeer(self.destination_hash)
                 return
 
@@ -427,23 +430,40 @@ class LXMPeer:
                 throttle_time = self.router.PN_STAMP_THROTTLE
                 RNS.log(f"Remote indicated that we're throttled, postponing sync for {RNS.prettytime(throttle_time)}", RNS.LOG_VERBOSE)
                 self.next_sync_attempt = time.time()+throttle_time
+                if self.link != None: self.link.teardown()
+                self.link  = None
+                self.state = LXMPeer.IDLE
                 return
 
-            elif response == False:
+            elif response == LXMPeer.ERROR_INVALID_KEY:
+                RNS.log("Remote indicated that peering key was invalid, clearing key and aborting sync", RNS.LOG_VERBOSE)
+                self.peering_key = None
+                if self.link != None: self.link.teardown()
+                self.link  = None
+                self.state = LXMPeer.IDLE
+                return
+
+            elif response == LXMPeer.ERROR_INVALID_DATA or response == LXMPeer.ERROR_INVALID_STAMP:
+                RNS.log(f"Remote rejected sync offer with error {hex(response)}, aborting sync", RNS.LOG_VERBOSE)
+                if self.link != None: self.link.teardown()
+                self.link  = None
+                self.state = LXMPeer.IDLE
+                return
+
+            elif response is False:
                 # Peer already has all advertised messages
                 for transient_id in self.last_offer:
                     if transient_id in self.unhandled_messages:
                         self.add_handled_message(transient_id)
                         self.remove_unhandled_message(transient_id)
-                    
 
-            elif response == True:
+            elif response is True:
                 # Peer wants all advertised messages
                 for transient_id in self.last_offer:
                     wanted_messages.append(self.router.propagation_entries[transient_id])
                     wanted_message_ids.append(transient_id)
 
-            else:
+            elif type(response) == list:
                 # Peer wants some advertised messages
                 for transient_id in self.last_offer.copy():
                     # If the peer did not want the message, it has
@@ -455,6 +475,13 @@ class LXMPeer:
                 for transient_id in response:
                     wanted_messages.append(self.router.propagation_entries[transient_id])
                     wanted_message_ids.append(transient_id)
+
+            else:
+                RNS.log(f"Received unexpected offer response {response} from {self}, aborting sync", RNS.LOG_VERBOSE)
+                if self.link != None: self.link.teardown()
+                self.link  = None
+                self.state = LXMPeer.IDLE
+                return
 
             if len(wanted_messages) > 0:
                 RNS.log(f"Peer {RNS.prettyhexrep(self.destination_hash)} wanted {str(len(wanted_messages))} of the available messages", RNS.LOG_VERBOSE)
@@ -501,6 +528,7 @@ class LXMPeer:
                 if self.link != None: self.link.teardown()
                 self.link  = None
                 self.state = LXMPeer.IDLE
+                return
 
             for transient_id in self.currently_transferring_messages:
                 self.add_handled_message(transient_id)

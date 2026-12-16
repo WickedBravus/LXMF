@@ -948,6 +948,8 @@ class LXMRouter:
             else:
                 if not data in self.peers: return LXMPeer.ERROR_NOT_FOUND
                 else:
+                    self.peers[data].next_sync_attempt = 0
+                    self.peers[data].sync_backoff = 0
                     self.peers[data].sync()
                     return True
 
@@ -1093,6 +1095,13 @@ class LXMRouter:
                 for link_id in inactive_offers:
                     RNS.log(f"Cleaning inbound sync link accounting for link {RNS.prettyhexrep(link_id)} since link is no longer active", RNS.LOG_DEBUG) # TODO: Remove at some point
                     self.accepted_offer_links.pop(link_id)
+
+            inactive_validated = []
+            for link_id in list(self.validated_peer_links.keys()):
+                if not link_id in active_link_ids: inactive_validated.append(link_id)
+
+            for link_id in inactive_validated:
+                self.validated_peer_links.pop(link_id, None)
         
         except Exception as e:
             RNS.log("An error occurred while cleaning inbound propagation links. The contained exception was: "+str(e), RNS.LOG_ERROR)
@@ -2609,9 +2618,16 @@ class LXMRouter:
             remote_hash = remote_destination.hash
             remote_str  = RNS.prettyhexrep(remote_hash)
 
+            if self.from_static_only:
+                if not remote_hash in self.static_peers:
+                    RNS.log(f"Rejecting propagation request from {remote_str} not in static peers list", RNS.LOG_DEBUG)
+                    return LXMPeer.ERROR_NO_ACCESS
+
             bypass_sequential = not self.propagation_static_peer_sequential and remote_hash in self.static_peers
-            if not bypass_sequential and self.propagation_sequential_validation and len(self.validating_pn_stamps_from) > 0:
-                RNS.log(f"Propagation offer from node {remote_str} postponed, already validating {len(self.validating_pn_stamps_from)} PN stamp batches", RNS.LOG_NOTICE)
+            with self.sequential_validation_lock:
+                validating_batches = sum(self.validating_pn_stamps_from.values())
+            if not bypass_sequential and self.propagation_sequential_validation and validating_batches > 0:
+                RNS.log(f"Propagation offer from node {remote_str} postponed, already validating {validating_batches} PN stamp batch{'es' if validating_batches != 1 else ''}", RNS.LOG_NOTICE)
                 return LXMPeer.ERROR_THROTTLED
 
             resources_transferring = self.propagation_resources_transferring
@@ -2626,18 +2642,14 @@ class LXMRouter:
                     return LXMPeer.ERROR_THROTTLED
                 else: self.throttled_peers.pop(remote_hash)
 
-            if self.from_static_only:
-                if not remote_hash in self.static_peers:
-                    RNS.log(f"Rejecting propagation request from {remote_str} not in static peers list", RNS.LOG_DEBUG)
-                    return LXMPeer.ERROR_NO_ACCESS
-
             try:
-                if type(data) != list and len(data) < 2: return LXMPeer.ERROR_INVALID_DATA
+                if type(data) != list or len(data) < 2: return LXMPeer.ERROR_INVALID_DATA
 
                 peering_id         = self.identity.hash+remote_identity.hash
                 target_cost        = self.peering_cost
                 peering_key        = data[0]
                 transient_ids      = data[1]
+                if type(transient_ids) != list: return LXMPeer.ERROR_INVALID_DATA
                 wanted_ids         = []
 
                 ts                 = time.time()
@@ -2659,6 +2671,7 @@ class LXMRouter:
                         return False
                     elif len(wanted_ids) == len(transient_ids):
                         RNS.log(f"Accepted all {len(wanted_ids)} offered message{'s' if len(wanted_ids) != 1 else ''} from {RNS.prettyhexrep(remote_hash)}", RNS.LOG_DEBUG)
+                        with self.accepted_offer_links_lock: self.accepted_offer_links[link_id] = self.OFFER_ACCEPTED
                         return True
                     else:
                         RNS.log(f"Accepted {len(wanted_ids)} offered message{'s' if len(wanted_ids) != 1 else ''} from {RNS.prettyhexrep(remote_hash)}", RNS.LOG_DEBUG)
@@ -2675,7 +2688,7 @@ class LXMRouter:
             try:
                 data = msgpack.unpackb(resource.data.read())
 
-                if type(data) == list and len(data) == 2 and type(data[0] == float) and type(data[1]) == list:
+                if type(data) == list and len(data) == 2 and (type(data[0]) == float or type(data[0]) == int) and type(data[1]) == list:
                     # This is a series of propagation messages from a peer or originator
                     remote_identity = resource.link.get_remote_identity()
                     remote_timebase = data[0]
@@ -2738,7 +2751,7 @@ class LXMRouter:
                         with self.sequential_validation_lock:
                             if remote_hash:
                                 RNS.log(f"Adding validation job accounting entry for {RNS.prettyhexrep(remote_hash)}", RNS.LOG_DEBUG) # TODO: Remove at some point
-                                self.validating_pn_stamps_from[remote_hash] = time.time()
+                                self.validating_pn_stamps_from[remote_hash] = self.validating_pn_stamps_from.get(remote_hash, 0) + 1
 
                         try:
                             min_accepted_cost  = max(0, self.propagation_stamp_cost-self.propagation_stamp_cost_flexibility)
@@ -2757,8 +2770,10 @@ class LXMRouter:
                             if remote_hash:
                                 with self.sequential_validation_lock:
                                     RNS.log(f"Cleaning validation job accounting entry for {RNS.prettyhexrep(remote_hash)}", RNS.LOG_DEBUG) # TODO: Remove at some point
-                                    try: self.validating_pn_stamps_from.pop(remote_hash)
-                                    except Exception as e: RNS.log(f"Failed to remove PN stamp validation job from sequential tracking: {e}", RNS.LOG_ERROR)
+                                    if remote_hash in self.validating_pn_stamps_from:
+                                        self.validating_pn_stamps_from[remote_hash] -= 1
+                                        if self.validating_pn_stamps_from[remote_hash] <= 0:
+                                            self.validating_pn_stamps_from.pop(remote_hash)
 
                             with self.accepted_offer_links_lock:
                                 if resource.link.link_id in self.accepted_offer_links:
