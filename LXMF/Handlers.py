@@ -20,6 +20,11 @@ class LXMFDeliveryAnnounceHandler:
         except Exception as e:
             RNS.log(f"Could not decode stamp cost from announce data. The contained exception was: {e}", RNS.LOG_DEBUG)
 
+        try:
+            self.lxmrouter.note_delivery_announce_interest(destination_hash)
+        except Exception as e:
+            RNS.log(f"Could not evaluate local interest for delivery announce. The contained exception was: {e}", RNS.LOG_DEBUG)
+
         for lxmessage in self.lxmrouter.pending_outbound:
             if destination_hash     == lxmessage.destination_hash:
                 if (lxmessage.method == LXMessage.DIRECT or lxmessage.method == LXMessage.OPPORTUNISTIC) and lxmessage.awaiting_path:

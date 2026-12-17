@@ -8,7 +8,7 @@ import atexit
 import signal
 import threading
 
-from collections import deque
+from collections import deque, OrderedDict
 
 import RNS
 import RNS.vendor.umsgpack as msgpack
@@ -75,6 +75,14 @@ class LXMRouter:
     PR_PATH_TIMEOUT       = 10
     PN_STAMP_THROTTLE     = 300
 
+    INVALID_STAMP_LRU_MAX           = 4096
+    FILTERED_NONLOCAL_LRU_MAX       = 16384
+    PN_STAMP_MAX_CONSECUTIVE_INVALID = 10
+    LOCAL_INTEREST_TTL              = 30*24*60*60
+    LOCAL_INTEREST_MAX              = 4096
+    INTERFACE_MODE_CACHE_TTL        = 60
+    INTERFACE_MODE_MISS_COOLDOWN    = 5
+
     PR_IDLE               = 0x00
     PR_PATH_REQUESTED     = 0x01
     PR_LINK_ESTABLISHING  = 0x02
@@ -115,7 +123,8 @@ class LXMRouter:
                  propagation_cost=PROPAGATION_COST, propagation_cost_flexibility=PROPAGATION_COST_FLEX,
                  peering_cost=PEERING_COST, max_peering_cost=MAX_PEERING_COST, max_inbound_syncs=MAX_INBOUND_SYNCS,
                  sequential_validation=SEQUENTIAL_VALIDATION, static_sequential=STATIC_SEQUENTIAL,
-                 pn_stamp_throttle=PN_STAMP_THROTTLE):
+                 pn_stamp_throttle=PN_STAMP_THROTTLE, filter_wan_inbound_by_local_interest=False,
+                 local_interest_path=None):
 
         random.seed(os.urandom(10))
 
@@ -144,6 +153,8 @@ class LXMRouter:
         self.propagation_node = False
         self.propagation_node_start_time = None
         self.pn_stamp_throttle = pn_stamp_throttle
+        self.filter_wan_inbound_by_local_interest = bool(filter_wan_inbound_by_local_interest)
+        self.local_interest_path = local_interest_path
 
         if storagepath == None: raise ValueError("LXMF cannot be initialised without a storage path")
         else:
@@ -211,6 +222,15 @@ class LXMRouter:
         self.accepted_offer_links_lock = threading.Lock()
         self.sequential_validation_lock = threading.Lock()
         self.incoming_delivery_resource_lock = threading.Lock()
+        self.inbound_filter_lru_lock = threading.Lock()
+        self.invalid_stamp_ids = OrderedDict()
+        self.filtered_nonlocal_ids = OrderedDict()
+        self.local_interest_lock = threading.Lock()
+        self.local_interest_destinations = OrderedDict()
+        self._interface_mode_cache_lock = threading.Lock()
+        self._interface_mode_cache = {}
+        self._interface_mode_cache_updated = 0.0
+        self._interface_mode_miss_refresh_at = 0.0
         self.exit_handler_running = False
 
         for destination_type in self.REQUIRED_DESTINATION_TYPES:
@@ -263,6 +283,8 @@ class LXMRouter:
         if self.store != None: self.__import_legacy_storage()       #
         else:                  self.__load_legacy_storage()         #
         #############################################################
+
+        self._load_local_interest()
 
         atexit.register(self.exit_handler)
         signal.signal(signal.SIGINT, self.sigint_handler)
@@ -436,6 +458,7 @@ class LXMRouter:
 
         self.delivery_destinations[delivery_destination.hash] = delivery_destination
         self.set_inbound_stamp_cost(delivery_destination.hash, stamp_cost)
+        self._forget_filtered_nonlocal_for_destination(delivery_destination.hash)
 
         return delivery_destination
 
@@ -568,8 +591,216 @@ class LXMRouter:
         if isinstance(destination_hash, bytes) and len(destination_hash) == RNS.Reticulum.TRUNCATED_HASHLENGTH//8:
             if not destination_hash in self.prioritised_list:
                 self.prioritised_list.append(destination_hash)
+            self._forget_filtered_nonlocal_for_destination(destination_hash)
         else:
             raise ValueError("Prioritised destination hash must be "+str(RNS.Reticulum.TRUNCATED_HASHLENGTH//8)+" bytes")
+
+    @staticmethod
+    def _allocated_file_bytes(filepath, fallback_size=0):
+        try:
+            st = os.stat(filepath)
+            blocks = getattr(st, "st_blocks", 0)
+            if blocks and blocks > 0:
+                return blocks * 512
+            return st.st_size
+        except Exception:
+            return fallback_size
+
+    @staticmethod
+    def _entry_allocated_size(entry):
+        return entry[7] if len(entry) > 7 else entry[3]
+
+    def _remember_invalid_stamp(self, transient_id):
+        if transient_id is None:
+            return
+        with self.inbound_filter_lru_lock:
+            self.invalid_stamp_ids[transient_id] = True
+            self.invalid_stamp_ids.move_to_end(transient_id)
+            while len(self.invalid_stamp_ids) > self.INVALID_STAMP_LRU_MAX:
+                self.invalid_stamp_ids.popitem(last=False)
+
+    def _remember_filtered_nonlocal(self, transient_id, destination_hash):
+        if transient_id is None:
+            return
+        with self.inbound_filter_lru_lock:
+            self.filtered_nonlocal_ids[transient_id] = destination_hash
+            self.filtered_nonlocal_ids.move_to_end(transient_id)
+            while len(self.filtered_nonlocal_ids) > self.FILTERED_NONLOCAL_LRU_MAX:
+                self.filtered_nonlocal_ids.popitem(last=False)
+
+    def _forget_filtered_nonlocal_for_destination(self, destination_hash):
+        if not isinstance(destination_hash, bytes):
+            return
+        with self.inbound_filter_lru_lock:
+            stale = [tid for tid, dh in self.filtered_nonlocal_ids.items() if dh == destination_hash]
+            for tid in stale:
+                self.filtered_nonlocal_ids.pop(tid, None)
+
+    def _load_local_interest(self):
+        if not self.local_interest_path or not os.path.isfile(self.local_interest_path):
+            return
+        try:
+            with open(self.local_interest_path, "rb") as fh:
+                raw = msgpack.unpackb(fh.read())
+            if not isinstance(raw, dict):
+                return
+            now = time.time()
+            items = []
+            for dest_hash, ts in raw.items():
+                if isinstance(dest_hash, bytes) and len(dest_hash) == LXMessage.DESTINATION_LENGTH and isinstance(ts, (int, float)):
+                    if now - ts <= self.LOCAL_INTEREST_TTL:
+                        items.append((dest_hash, float(ts)))
+            items.sort(key=lambda item: item[1])
+            if len(items) > self.LOCAL_INTEREST_MAX:
+                items = items[-self.LOCAL_INTEREST_MAX:]
+            with self.local_interest_lock:
+                self.local_interest_destinations = OrderedDict(items)
+        except Exception as e:
+            RNS.log(f"Could not load local interest cache from {self.local_interest_path}: {e}", RNS.LOG_DEBUG)
+
+    def _save_local_interest_unlocked(self):
+        if not self.local_interest_path:
+            return
+        tmp_path = f"{self.local_interest_path}.tmp.{os.getpid()}.{threading.get_ident()}"
+        try:
+            parent_dir = os.path.dirname(self.local_interest_path)
+            if parent_dir and not os.path.isdir(parent_dir):
+                os.makedirs(parent_dir, exist_ok=True)
+            payload = msgpack.packb(dict(self.local_interest_destinations))
+            fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                fh = os.fdopen(fd, "wb")
+            except Exception:
+                os.close(fd)
+                raise
+            with fh:
+                fh.write(payload)
+            os.replace(tmp_path, self.local_interest_path)
+        except Exception as e:
+            try:
+                if os.path.exists(tmp_path): os.unlink(tmp_path)
+            except Exception:
+                pass
+            RNS.log(f"Could not persist local interest cache to {self.local_interest_path}: {e}", RNS.LOG_DEBUG)
+
+    def register_local_interest(self, destination_hash, persist=True):
+        if not isinstance(destination_hash, bytes) or len(destination_hash) != LXMessage.DESTINATION_LENGTH:
+            return False
+        now = time.time()
+        mutated = False
+        with self.local_interest_lock:
+            expired = [dh for dh, ts in self.local_interest_destinations.items() if now - ts > self.LOCAL_INTEREST_TTL]
+            for dh in expired:
+                self.local_interest_destinations.pop(dh, None)
+                mutated = True
+
+            is_new = destination_hash not in self.local_interest_destinations
+            self.local_interest_destinations[destination_hash] = now
+            self.local_interest_destinations.move_to_end(destination_hash)
+            if is_new:
+                mutated = True
+            while len(self.local_interest_destinations) > self.LOCAL_INTEREST_MAX:
+                self.local_interest_destinations.popitem(last=False)
+                mutated = True
+
+            if persist and mutated and self.local_interest_path:
+                self._save_local_interest_unlocked()
+
+        self._forget_filtered_nonlocal_for_destination(destination_hash)
+        return True
+
+    def is_local_interest(self, destination_hash):
+        if destination_hash in self.prioritised_list or destination_hash in self.delivery_destinations:
+            return True
+        now = time.time()
+        with self.local_interest_lock:
+            ts = self.local_interest_destinations.get(destination_hash)
+            if ts is None:
+                return False
+            if now - ts > self.LOCAL_INTEREST_TTL:
+                self.local_interest_destinations.pop(destination_hash, None)
+                if self.local_interest_path:
+                    self._save_local_interest_unlocked()
+                return False
+            return True
+
+    @staticmethod
+    def _get_next_hop_if_name_safe(destination_hash):
+        try:
+            rns_instance = RNS.Reticulum.get_instance()
+            if rns_instance is None:
+                return None
+            if_name = rns_instance.get_next_hop_if_name(destination_hash)
+            if not isinstance(if_name, str) or not if_name or if_name == "None":
+                return None
+            return if_name
+        except Exception:
+            return None
+
+    def _refresh_interface_mode_cache_unlocked(self, now):
+        try:
+            rns_instance = RNS.Reticulum.get_instance()
+            if rns_instance is None:
+                return
+            stats = rns_instance.get_interface_stats()
+            if isinstance(stats, dict) and isinstance(stats.get("interfaces"), list):
+                mapping = {}
+                for iface in stats["interfaces"]:
+                    if isinstance(iface, dict):
+                        name = iface.get("name")
+                        mode = iface.get("mode")
+                        if isinstance(name, str) and mode is not None:
+                            mapping[name] = mode
+                self._interface_mode_cache = mapping
+                self._interface_mode_cache_updated = now
+        except Exception:
+            pass
+
+    def _get_interface_mode(self, if_name):
+        if not isinstance(if_name, str) or not if_name or if_name == "None":
+            return None
+        now = time.time()
+        with self._interface_mode_cache_lock:
+            if now - self._interface_mode_cache_updated >= self.INTERFACE_MODE_CACHE_TTL:
+                self._refresh_interface_mode_cache_unlocked(now)
+            mode = self._interface_mode_cache.get(if_name)
+            if mode is None and (now - self._interface_mode_miss_refresh_at >= self.INTERFACE_MODE_MISS_COOLDOWN):
+                self._interface_mode_miss_refresh_at = now
+                self._refresh_interface_mode_cache_unlocked(now)
+                mode = self._interface_mode_cache.get(if_name)
+            return mode
+
+    def _is_boundary_peer(self, peer_destination_hash):
+        if_name = self._get_next_hop_if_name_safe(peer_destination_hash)
+        if if_name is None:
+            return False
+        mode = self._get_interface_mode(if_name)
+        if mode is None:
+            return False
+        return mode == RNS.Interfaces.Interface.Interface.MODE_BOUNDARY
+
+    def note_delivery_announce_interest(self, destination_hash):
+        hops = RNS.Transport.hops_to(destination_hash)
+        if hops is None or hops > 2:
+            return False
+        if_name = self._get_next_hop_if_name_safe(destination_hash)
+        if if_name is None:
+            return False
+        if if_name.startswith("LocalInterface[") or if_name.startswith("Shared Instance["):
+            return self.register_local_interest(destination_hash)
+        mode = self._get_interface_mode(if_name)
+        if mode is None or mode == RNS.Interfaces.Interface.Interface.MODE_BOUNDARY:
+            return False
+        return self.register_local_interest(destination_hash)
+
+    def _mark_peer_inbound_liveness(self, remote_hash):
+        if remote_hash is not None and remote_hash in self.peers:
+            peer = self.peers[remote_hash]
+            peer.alive = True
+            peer.last_heard = time.time()
+            if peer.sync_backoff > 0:
+                peer.sync_backoff = 0
+                peer.next_sync_attempt = 0
 
     def unprioritise(self, identity_hash=None):
         if isinstance(destination_hash, bytes) and len(destination_hash) == RNS.Reticulum.TRUNCATED_HASHLENGTH//8:
@@ -657,7 +888,9 @@ class LXMRouter:
                                 received           = float(components[1])
                                 stamp_value        = quantize_cost(components[2])
                                 filepath           = self.messagepath+"/"+filename
-                                msg_size           = os.path.getsize(filepath)
+                                st_info            = os.stat(filepath)
+                                msg_size           = st_info.st_size
+                                alloc_size         = st_info.st_blocks * 512 if getattr(st_info, "st_blocks", 0) > 0 else st_info.st_size
                                 file               = open(filepath, "rb")
                                 destination_hash   = file.read(LXMessage.DESTINATION_LENGTH)
                                 file.close()
@@ -666,10 +899,11 @@ class LXMRouter:
                                     destination_hash,   # 0: Destination hash
                                     filepath,           # 1: Storage location
                                     received,           # 2: Receive timestamp
-                                    msg_size,           # 3: Message size
+                                    msg_size,           # 3: Message size (logical bytes)
                                     [],                 # 4: Handled peers
                                     [],                 # 5: Unhandled peers
                                     stamp_value,        # 6: Stamp value
+                                    alloc_size,         # 7: Physical allocated bytes (st_blocks * 512)
                                 ]
 
                             except Exception as e:
@@ -833,7 +1067,7 @@ class LXMRouter:
 
     def message_storage_size(self):
         if self.propagation_node:
-            return sum(self.propagation_entries[f][3] for f in self.propagation_entries)
+            return sum(self._entry_allocated_size(self.propagation_entries[f]) for f in self.propagation_entries)
         else:
             return None
 
@@ -1201,7 +1435,7 @@ class LXMRouter:
     def get_weight(self, transient_id):
         dst_hash   = self.propagation_entries[transient_id][0]
         lxm_rcvd   = self.propagation_entries[transient_id][2]
-        lxm_size   = self.propagation_entries[transient_id][3]
+        lxm_size   = self._entry_allocated_size(self.propagation_entries[transient_id])
 
         now        = time.time()
         age_weight = max(1, (now - lxm_rcvd)/60/60/24/4)
@@ -1397,9 +1631,10 @@ class LXMRouter:
                                 os.unlink(filepath)
                             
                             self.propagation_entries.pop(transient_id)
-                            bytes_cleaned += entry[3]
+                            cleaned_size = self._entry_allocated_size(entry)
+                            bytes_cleaned += cleaned_size
 
-                            RNS.log("Removed "+RNS.prettyhexrep(transient_id)+" with weight "+str(w[1])+" to clear up "+RNS.prettysize(entry[3])+", now cleaned "+RNS.prettysize(bytes_cleaned)+" out of "+RNS.prettysize(bytes_needed)+" needed", RNS.LOG_EXTREME)
+                            RNS.log("Removed "+RNS.prettyhexrep(transient_id)+" with weight "+str(w[1])+" to clear up "+RNS.prettysize(cleaned_size)+", now cleaned "+RNS.prettysize(bytes_cleaned)+" out of "+RNS.prettysize(bytes_needed)+" needed", RNS.LOG_EXTREME)
     
                         except Exception as e:
                             RNS.log("Error while cleaning LXMF message from message store. The contained exception was: "+str(e), RNS.LOG_ERROR)
@@ -1715,6 +1950,7 @@ class LXMRouter:
         elif not self.identity_allowed(remote_identity): return LXMPeer.ERROR_NO_ACCESS
         else:
             try:
+                self.register_local_interest(RNS.Destination.hash(remote_identity, APP_NAME, "delivery"))
                 remote_destination = RNS.Destination(remote_identity, RNS.Destination.OUT, RNS.Destination.SINGLE, APP_NAME, "delivery")
 
                 # If both want and have fields are empty, send a list of
@@ -2665,8 +2901,18 @@ class LXMRouter:
                 else:
                     RNS.log(f"Peering key validated for incoming offer in {RNS.prettytime(td)}", RNS.LOG_DEBUG)
                     self.validated_peer_links[link_id] = True
-                    for transient_id in transient_ids:
-                        if not transient_id in self.propagation_entries: wanted_ids.append(transient_id)
+                    self._mark_peer_inbound_liveness(remote_hash)
+                    with self.inbound_filter_lru_lock:
+                        for transient_id in transient_ids:
+                            if transient_id in self.propagation_entries:
+                                continue
+                            if transient_id in self.invalid_stamp_ids:
+                                self.invalid_stamp_ids.move_to_end(transient_id)
+                                continue
+                            if transient_id in self.filtered_nonlocal_ids:
+                                self.filtered_nonlocal_ids.move_to_end(transient_id)
+                                continue
+                            wanted_ids.append(transient_id)
 
                     if len(wanted_ids) == 0:
                         RNS.log(f"No wanted messages in offer from {RNS.prettyhexrep(remote_hash)}", RNS.LOG_DEBUG)
@@ -2755,13 +3001,40 @@ class LXMRouter:
                                 RNS.log(f"Adding validation job accounting entry for {RNS.prettyhexrep(remote_hash)}", RNS.LOG_DEBUG) # TODO: Remove at some point
                                 self.validating_pn_stamps_from[remote_hash] = self.validating_pn_stamps_from.get(remote_hash, 0) + 1
 
+                        messages_to_validate = messages
+                        filtered_nonlocal_count = 0
                         try:
-                            min_accepted_cost  = max(0, self.propagation_stamp_cost-self.propagation_stamp_cost_flexibility)
-                            validated_messages = LXStamper.validate_pn_stamps(messages, min_accepted_cost)
-                            invalid_stamps     = len(messages)-len(validated_messages)
-                            ms                 = "" if invalid_stamps == 1 else "s"
-                            if len(validated_messages) == len(messages): RNS.log(f"All message stamps validated from {remote_str}", RNS.LOG_VERBOSE)
-                            else:                                        RNS.log(f"Transfer from {remote_str} contained {invalid_stamps} invalid stamp{ms}", RNS.LOG_WARNING)
+                            if self.filter_wan_inbound_by_local_interest and peering_key_valid and remote_hash != None and self._is_boundary_peer(remote_hash):
+                                messages_to_validate = []
+                                for raw in messages:
+                                    if isinstance(raw, (bytes, bytearray)) and len(raw) > LXMessage.LXMF_OVERHEAD + LXStamper.STAMP_SIZE:
+                                        dest_hash = bytes(raw[:LXMessage.DESTINATION_LENGTH])
+                                        if not self.is_local_interest(dest_hash):
+                                            tid = RNS.Identity.full_hash(bytes(raw[:-LXStamper.STAMP_SIZE]))
+                                            self._remember_filtered_nonlocal(tid, dest_hash)
+                                            filtered_nonlocal_count += 1
+                                            continue
+                                    messages_to_validate.append(raw)
+                                if filtered_nonlocal_count > 0:
+                                    RNS.log(f"Filtered {filtered_nonlocal_count}/{len(messages)} non-local WAN propagation message(s) from {remote_str} before stamp validation", RNS.LOG_VERBOSE)
+
+                            if len(messages_to_validate) == 0:
+                                validated_messages = []
+                                invalid_transient_ids = []
+                            else:
+                                min_accepted_cost  = max(0, self.propagation_stamp_cost-self.propagation_stamp_cost_flexibility)
+                                validated_messages, invalid_transient_ids = LXStamper.validate_pn_stamps(
+                                    messages_to_validate,
+                                    min_accepted_cost,
+                                    max_consecutive_invalid=self.PN_STAMP_MAX_CONSECUTIVE_INVALID,
+                                    return_invalid_ids=True,
+                                )
+                                for inv_tid in invalid_transient_ids:
+                                    self._remember_invalid_stamp(inv_tid)
+                                invalid_stamps     = len(messages_to_validate)-len(validated_messages)
+                                ms                 = "" if invalid_stamps == 1 else "s"
+                                if len(validated_messages) == len(messages_to_validate): RNS.log(f"All message stamps validated from {remote_str}", RNS.LOG_VERBOSE)
+                                else:                                                    RNS.log(f"Transfer from {remote_str} contained {invalid_stamps} invalid stamp{ms}", RNS.LOG_WARNING)
 
                         except Exception as e:
                             RNS.log(f"Error while validating received propagation message stamps: {e}", RNS.LOG_ERROR)
@@ -2804,7 +3077,9 @@ class LXMRouter:
                             self.lxmf_propagation(lxmf_data, from_peer=peer, stamp_value=stamp_value, stamp_data=stamp_data)
                             if peer != None: peer.queue_handled_message(transient_id)
 
-                        invalid_message_count = len(messages) - len(validated_messages)
+                        invalid_message_count = len(messages_to_validate) - len(validated_messages)
+                        if peering_key_valid and invalid_message_count == 0:
+                            self._mark_peer_inbound_liveness(remote_hash)
                         if invalid_message_count > 0:
                             resource.link.teardown()
                             if remote_identity != None:
@@ -2897,9 +3172,10 @@ class LXMRouter:
                             value_component = f"_{stamp_value}" if stamp_value and stamp_value > 0 else ""
                             file_path       = f"{self.messagepath}/{RNS.hexrep(transient_id, delimit=False)}_{received}{value_component}"
                             with open(file_path, "wb") as msg_file: msg_file.write(stamped_data)
+                            alloc_size = self._allocated_file_bytes(file_path, len(stamped_data))
 
                             RNS.log(f"Received propagated LXMF message {RNS.prettyhexrep(transient_id)} with stamp value {stamp_value}, adding to peer distribution queues...", RNS.LOG_EXTREME)
-                            self.propagation_entries[transient_id] = [destination_hash, file_path, time.time(), len(stamped_data), [], [], stamp_value]
+                            self.propagation_entries[transient_id] = [destination_hash, file_path, time.time(), len(stamped_data), [], [], stamp_value, alloc_size]
                             self.enqueue_peer_distribution(transient_id, from_peer)
 
                         else:

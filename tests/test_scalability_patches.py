@@ -1,0 +1,517 @@
+import io
+import os
+import stat
+import tempfile
+import threading
+import time
+import unittest
+from collections import OrderedDict
+from unittest import mock
+
+import RNS
+import RNS.vendor.umsgpack as msgpack
+
+import LXMF
+import LXMF.LXStamper as LXStamper
+from LXMF.Handlers import LXMFDeliveryAnnounceHandler
+from LXMF.LXMessage import LXMessage
+from LXMF.LXMPeer import LXMPeer
+from LXMF.LXMRouter import LXMRouter
+
+
+def _make_stub_router(tmpdir, filter_wan=False, local_interest_path=None):
+    """Build an LXMRouter instance without starting live RNS network threads."""
+    router = LXMRouter.__new__(LXMRouter)
+    router.identity = RNS.Identity(create_keys=True)
+    router.storagepath = os.path.join(tmpdir, "lxmf")
+    router.messagepath = os.path.join(router.storagepath, "messagestore")
+    router.ratchetpath = os.path.join(router.storagepath, "ratchets")
+    os.makedirs(router.messagepath, exist_ok=True)
+    os.makedirs(router.ratchetpath, exist_ok=True)
+    router.store = None
+    router.propagation_node = True
+    router.propagation_entries = {}
+    router.peers = {}
+    router.static_peers = []
+    router.prioritised_list = []
+    router.delivery_destinations = {}
+    router.allowed_list = []
+    router.auth_required = False
+    router.from_static_only = False
+    router.autopeer = False
+    router.autopeer_maxdepth = 1
+    router.propagation_sequential_validation = True
+    router.propagation_static_peer_sequential = False
+    router.propagation_max_inbound_syncs = 3
+    router.propagation_stamp_cost = 16.0
+    router.propagation_stamp_cost_flexibility = 3.0
+    router.peering_cost = 18.0
+    router.pn_stamp_throttle = 180
+    router.throttled_peers = {}
+    router.accepted_offer_links = {}
+    router.accepted_offer_links_lock = threading.Lock()
+    router.validated_peer_links = {}
+    router.sequential_validation_lock = threading.Lock()
+    router.validating_pn_stamps_from = {}
+    router.locally_delivered_transient_ids = {}
+    router.locally_processed_transient_ids = {}
+    router.delivered_transient_ids_lock = threading.Lock()
+    router.processed_transient_ids_lock = threading.Lock()
+    router.peer_distribution_queue = []
+    router.client_propagation_messages_received = 0
+    router.unpeered_propagation_incoming = 0
+    router.unpeered_propagation_rx_bytes = 0
+    router.message_storage_limit = None
+    router.filter_wan_inbound_by_local_interest = filter_wan
+    router.local_interest_path = local_interest_path
+    router.inbound_filter_lru_lock = threading.Lock()
+    router.invalid_stamp_ids = OrderedDict()
+    router.filtered_nonlocal_ids = OrderedDict()
+    router.local_interest_lock = threading.Lock()
+    router.local_interest_destinations = OrderedDict()
+    router._interface_mode_cache_lock = threading.Lock()
+    router._interface_mode_cache = {}
+    router._interface_mode_cache_updated = 0.0
+    router._interface_mode_miss_refresh_at = 0.0
+    router.enqueue_peer_distribution = lambda tid, from_peer: router.peer_distribution_queue.append((tid, from_peer))
+    router._load_local_interest()
+    return router
+
+
+def _make_raw_pn_message(dest_hash, body_len=200, stamp_bytes=None):
+    assert len(dest_hash) == LXMessage.DESTINATION_LENGTH
+    # Ensure len(lxm_data) > LXMessage.LXMF_OVERHEAD (112)
+    lxm_data = dest_hash + os.urandom(max(LXMessage.LXMF_OVERHEAD + 16, body_len))
+    stamp = stamp_bytes if stamp_bytes is not None else (b"\x00" * LXStamper.STAMP_SIZE)
+    raw = lxm_data + stamp
+    tid = RNS.Identity.full_hash(lxm_data)
+    return raw, lxm_data, tid, stamp
+
+
+class _FakeLink:
+    def __init__(self, link_id, remote_identity):
+        self.link_id = link_id
+        self._remote_identity = remote_identity
+        self.torn_down = False
+
+    def get_remote_identity(self):
+        return self._remote_identity
+
+    def teardown(self):
+        self.torn_down = True
+
+
+class _FakeResource:
+    def __init__(self, payload_obj, link):
+        self.status = RNS.Resource.COMPLETE
+        self.data = io.BytesIO(msgpack.packb(payload_obj))
+        self.link = link
+
+
+class TestScalabilityPatches(unittest.TestCase):
+    # ------------------------------------------------------------------
+    # 1. Physical block storage accounting (entry[7] vs logical entry[3])
+    # ------------------------------------------------------------------
+    def test_physical_block_accounting_vs_logical_wire_size(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            router = _make_stub_router(tmp)
+            dest = os.urandom(LXMessage.DESTINATION_LENGTH)
+            _, lxm_data, tid, stamp = _make_raw_pn_message(dest, body_len=250)
+
+            # Force a known physical allocation of 8 * 512 = 4096 bytes while logical size < 500 bytes
+            fake_stat = mock.MagicMock(st_size=len(lxm_data) + len(stamp), st_blocks=8)
+            with mock.patch("os.stat", return_value=fake_stat):
+                ok = router.lxmf_propagation(lxm_data, stamp_value=20.0, stamp_data=stamp)
+                self.assertTrue(ok)
+
+            entry = router.propagation_entries[tid]
+            logical_len = len(lxm_data) + len(stamp)
+            self.assertEqual(len(entry), 8)
+            self.assertEqual(entry[3], logical_len)
+            self.assertEqual(entry[7], 4096)
+            # Wire size helper MUST still return logical bytes for LXMPeer.sync()
+            self.assertEqual(router.get_size(tid), logical_len)
+            # Storage accounting and weight MUST use physical entry[7]
+            self.assertEqual(router.message_storage_size(), 4096)
+            self.assertGreaterEqual(router.get_weight(tid), 4096.0)
+
+            # Verify clean_message_store() evicts using physical entry[7]
+            _, lxm_data2, tid2, stamp2 = _make_raw_pn_message(dest, body_len=250)
+            with mock.patch("os.stat", return_value=fake_stat):
+                router.lxmf_propagation(lxm_data2, stamp_value=20.0, stamp_data=stamp2)
+            self.assertEqual(router.message_storage_size(), 8192)
+            # Set limit to 5000 bytes (5 KB): logical total is ~600 bytes (< 5000),
+            # physical total is 8192 bytes (> 5000), so exactly 1 entry (4096B) must be evicted!
+            router.message_storage_limit = 5000
+            router.clean_message_store()
+            self.assertEqual(len(router.propagation_entries), 1)
+            self.assertEqual(router.message_storage_size(), 4096)
+
+            # Verify enable_propagation() re-indexing also computes entry[7] = st_blocks * 512
+            remaining_tid = next(iter(router.propagation_entries.keys()))
+            remaining_path = router.propagation_entries[remaining_tid][1]
+            self.assertTrue(os.path.isfile(remaining_path))
+            st_real = os.stat(remaining_path)
+            expected_alloc = st_real.st_blocks * 512 if getattr(st_real, "st_blocks", 0) > 0 else st_real.st_size
+            # Re-simulate the enable_propagation stat line
+            self.assertEqual(router._allocated_file_bytes(remaining_path), expected_alloc)
+            self.assertGreaterEqual(expected_alloc, st_real.st_size)
+
+    # ------------------------------------------------------------------
+    # 2. Split LRUs + Sequential & Pooled Chunked Invalid-Stamp Abort
+    # ------------------------------------------------------------------
+    def test_invalid_stamp_lru_skips_reoffered_hashes_and_sequential_abort(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            router = _make_stub_router(tmp)
+            dest = os.urandom(LXMessage.DESTINATION_LENGTH)
+            # Create 25 invalid messages (high target cost=240 guarantees rejection without heavy PoW)
+            items = [_make_raw_pn_message(dest) for _ in range(25)]
+            raw_list = [x[0] for x in items]
+            tids = [x[2] for x in items]
+
+            # Sequential validation (len=25 <= 256) with max_consecutive_invalid=10
+            validated, invalid_ids = LXStamper.validate_pn_stamps(
+                raw_list,
+                target_cost=240,
+                max_consecutive_invalid=10,
+                return_invalid_ids=True,
+            )
+            self.assertEqual(validated, [])
+            # MUST contain ONLY the 10 actually-checked invalid IDs, NEVER the unvalidated 15-item tail
+            self.assertEqual(len(invalid_ids), 10)
+            self.assertEqual(invalid_ids, tids[:10])
+
+            # Backwards-compatible 2-arg call returns list directly
+            legacy_res = LXStamper.validate_pn_stamps(raw_list[:3], target_cost=240)
+            self.assertIsInstance(legacy_res, list)
+            self.assertEqual(legacy_res, [])
+
+            # Record invalid IDs into router LRU and verify offer_request() skips them in O(1)
+            for inv_tid in invalid_ids:
+                router._remember_invalid_stamp(inv_tid)
+            # Also record a filtered_nonlocal_id
+            router._remember_filtered_nonlocal(tids[10], dest)
+
+            remote_id = RNS.Identity(create_keys=True)
+            with mock.patch.object(LXStamper, "validate_peering_key", return_value=True):
+                resp = router.offer_request(
+                    LXMPeer.OFFER_REQUEST_PATH,
+                    [b"fake_key", tids[:12]],
+                    request_id=b"req1",
+                    link_id=b"link1",
+                    remote_identity=remote_id,
+                    requested_at=time.time(),
+                )
+            # tids[0..9] are in invalid_stamp_ids, tids[10] in filtered_nonlocal_ids -> ONLY tids[11] wanted!
+            self.assertEqual(resp, [tids[11]])
+
+    def test_pooled_chunked_abort_uses_single_pool_and_excludes_unvalidated_tail(self):
+        dest = os.urandom(LXMessage.DESTINATION_LENGTH)
+        # 300 > PN_VALIDATION_POOL_MIN_SIZE (256) -> triggers pooled path
+        items = [_make_raw_pn_message(dest) for _ in range(300)]
+        raw_list = [x[0] for x in items]
+        tids = [x[2] for x in items]
+
+        pool_creations = []
+        starmap_chunk_sizes = []
+
+        class _MockPool:
+            def __init__(self, procs):
+                pool_creations.append(procs)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def starmap(self, fn, iterable):
+                args = list(iterable)
+                starmap_chunk_sizes.append(len(args))
+                # All invalid (None, None, None, None)
+                return [(None, None, None, None) for _ in args]
+
+        fake_ctx = mock.MagicMock()
+        fake_ctx.Pool.side_effect = _MockPool
+
+        with mock.patch("multiprocessing.get_context", return_value=fake_ctx), \
+             mock.patch.object(RNS.vendor.platformutils, "is_android", return_value=False):
+            validated, invalid_ids = LXStamper.validate_pn_stamps(
+                raw_list,
+                target_cost=240,
+                max_consecutive_invalid=10,
+                return_invalid_ids=True,
+            )
+
+        self.assertEqual(validated, [])
+        # Opened ONE pool, ran ONLY chunk 1 (64 items), aborted before chunks 2..5!
+        self.assertEqual(len(pool_creations), 1)
+        self.assertEqual(starmap_chunk_sizes, [64])
+        self.assertEqual(len(invalid_ids), 64)
+        self.assertEqual(invalid_ids, tids[:64])
+
+    # ------------------------------------------------------------------
+    # 3. Interface-Aware WAN Drop-Before-Stamp Filter + Persistent Interest
+    # ------------------------------------------------------------------
+    def test_wan_boundary_filter_drops_nonlocal_without_false_throttle_and_persists(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            li_path = os.path.join(tmp, "local_interest")
+            router = _make_stub_router(tmp, filter_wan=True, local_interest_path=li_path)
+
+            local_dest = os.urandom(LXMessage.DESTINATION_LENGTH)
+            nonlocal_dest = os.urandom(LXMessage.DESTINATION_LENGTH)
+            router.prioritise(local_dest)
+
+            # Peer identity & destination
+            peer_id = RNS.Identity(create_keys=True)
+            peer_dest_hash = RNS.Destination.hash(peer_id, LXMF.APP_NAME, "propagation")
+            peer = LXMPeer(router, peer_dest_hash)
+            peer.alive = False
+            peer.sync_backoff = 120
+            peer.next_sync_attempt = time.time() + 120
+            router.peers[peer_dest_hash] = peer
+
+            # Mock RNS interface resolution: peer is on MODE_BOUNDARY
+            fake_rns = mock.MagicMock()
+            fake_rns.get_next_hop_if_name.return_value = "TCPInterface[RMAP World/rmap.world:4242]"
+            fake_rns.get_interface_stats.return_value = {
+                "interfaces": [
+                    {"name": "TCPInterface[RMAP World/rmap.world:4242]", "mode": RNS.Interfaces.Interface.Interface.MODE_BOUNDARY},
+                    {"name": "AutoInterfacePeer[wlan0/fe80::1]", "mode": RNS.Interfaces.Interface.Interface.MODE_INTERNAL},
+                ]
+            }
+
+            raw_nonlocal, _, tid_nonlocal, _ = _make_raw_pn_message(nonlocal_dest)
+            raw_local, lxm_local, tid_local, stamp_local = _make_raw_pn_message(local_dest)
+
+            # Case A: 100% filtered batch from MODE_BOUNDARY peer -> LXStamper NOT called, NO throttle, liveness updated!
+            link_a = _FakeLink(b"linkA", peer_id)
+            router.validated_peer_links[b"linkA"] = True
+            res_a = _FakeResource([time.time(), [raw_nonlocal]], link_a)
+
+            with mock.patch.object(RNS.Reticulum, "get_instance", return_value=fake_rns), \
+                 mock.patch.object(LXStamper, "validate_pn_stamps") as mock_val:
+                router.propagation_resource_concluded(res_a)
+                mock_val.assert_not_called()
+
+            self.assertFalse(link_a.torn_down)
+            self.assertNotIn(peer_dest_hash, router.throttled_peers)
+            self.assertEqual(router.validating_pn_stamps_from, {})
+            self.assertIn(tid_nonlocal, router.filtered_nonlocal_ids)
+            self.assertEqual(router.filtered_nonlocal_ids[tid_nonlocal], nonlocal_dest)
+            # Inbound liveness updated even on 100% filtered batch!
+            self.assertTrue(peer.alive)
+            self.assertEqual(peer.sync_backoff, 0)
+            self.assertEqual(peer.next_sync_attempt, 0)
+
+            # Case B: Mixed batch (1 non-local + 1 local) -> only local passed to LXStamper, 0 false invalid count
+            link_b = _FakeLink(b"linkB", peer_id)
+            router.validated_peer_links[b"linkB"] = True
+            res_b = _FakeResource([time.time(), [raw_nonlocal, raw_local]], link_b)
+
+            with mock.patch.object(RNS.Reticulum, "get_instance", return_value=fake_rns), \
+                 mock.patch.object(LXStamper, "validate_pn_stamps", return_value=([[tid_local, lxm_local, 20.0, stamp_local]], [])) as mock_val:
+                router.propagation_resource_concluded(res_b)
+                mock_val.assert_called_once()
+                passed_msgs = mock_val.call_args[0][0]
+                self.assertEqual(passed_msgs, [raw_local])
+
+            self.assertFalse(link_b.torn_down)
+            self.assertNotIn(peer_dest_hash, router.throttled_peers)
+            self.assertIn(tid_local, router.propagation_entries)
+
+            # Case C: Non-peer client deposit (link NOT in validated_peer_links) MUST pass unfiltered
+            client_id = RNS.Identity(create_keys=True)
+            link_c = _FakeLink(b"linkC", client_id)
+            res_c = _FakeResource([time.time(), [raw_nonlocal]], link_c)
+            with mock.patch.object(RNS.Reticulum, "get_instance", return_value=fake_rns), \
+                 mock.patch.object(LXStamper, "validate_pn_stamps", return_value=([], [])) as mock_val:
+                router.propagation_resource_concluded(res_c)
+                mock_val.assert_called_once()
+                self.assertEqual(mock_val.call_args[0][0], [raw_nonlocal])
+
+            # Case D: MODE_INTERNAL peer sync MUST pass unfiltered
+            fake_rns.get_next_hop_if_name.return_value = "AutoInterfacePeer[wlan0/fe80::1]"
+            link_d = _FakeLink(b"linkD", peer_id)
+            router.validated_peer_links[b"linkD"] = True
+            res_d = _FakeResource([time.time(), [raw_nonlocal]], link_d)
+            with mock.patch.object(RNS.Reticulum, "get_instance", return_value=fake_rns), \
+                 mock.patch.object(LXStamper, "validate_pn_stamps", return_value=([], [])) as mock_val:
+                router.propagation_resource_concluded(res_d)
+                mock_val.assert_called_once()
+                self.assertEqual(mock_val.call_args[0][0], [raw_nonlocal])
+
+            # Case E: New local user entering local interest pops matching filtered_nonlocal_ids & persists 0600
+            self.assertIn(tid_nonlocal, router.filtered_nonlocal_ids)
+            router.register_local_interest(nonlocal_dest)
+            self.assertNotIn(tid_nonlocal, router.filtered_nonlocal_ids)
+            self.assertTrue(os.path.isfile(li_path))
+            self.assertEqual(stat.S_IMODE(os.stat(li_path).st_mode), 0o600)
+
+            # Verify persistence across router restart
+            router2 = _make_stub_router(tmp, filter_wan=True, local_interest_path=li_path)
+            self.assertTrue(router2.is_local_interest(nonlocal_dest))
+
+            # Verify Source #2 (message_get_request) registers fetching client's delivery hash
+            fetch_id = RNS.Identity(create_keys=True)
+            fetch_dest_hash = RNS.Destination.hash(fetch_id, LXMF.APP_NAME, "delivery")
+            self.assertFalse(router2.is_local_interest(fetch_dest_hash))
+            router2.message_get_request("/get", [None, None], b"r1", fetch_id, time.time())
+            self.assertTrue(router2.is_local_interest(fetch_dest_hash))
+
+    def test_delivery_announce_source3_checks_hops_before_rpc_and_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            router = _make_stub_router(tmp, filter_wan=True)
+            handler = LXMFDeliveryAnnounceHandler(router)
+            router.pending_outbound = []
+            router.update_stamp_cost = lambda dh, sc: None
+
+            far_dest = os.urandom(LXMessage.DESTINATION_LENGTH)
+            wan_dest = os.urandom(LXMessage.DESTINATION_LENGTH)
+            none_dest = os.urandom(LXMessage.DESTINATION_LENGTH)
+            err_dest = os.urandom(LXMessage.DESTINATION_LENGTH)
+            lora_dest = os.urandom(LXMessage.DESTINATION_LENGTH)
+            shared_dest = os.urandom(LXMessage.DESTINATION_LENGTH)
+
+            fake_rns = mock.MagicMock()
+            fake_rns.get_interface_stats.return_value = {
+                "interfaces": [
+                    {"name": "TCPInterface[RMAP]", "mode": RNS.Interfaces.Interface.Interface.MODE_BOUNDARY},
+                    {"name": "UDPInterface[LoRa]", "mode": RNS.Interfaces.Interface.Interface.MODE_INTERNAL},
+                ]
+            }
+
+            with mock.patch.object(RNS.Reticulum, "get_instance", return_value=fake_rns):
+                # 1. hops > 2 -> ZERO RPC calls!
+                with mock.patch.object(RNS.Transport, "hops_to", return_value=3):
+                    handler.received_announce(far_dest, None, None)
+                fake_rns.get_next_hop_if_name.assert_not_called()
+                self.assertFalse(router.is_local_interest(far_dest))
+
+                # 2. hops <= 2 on MODE_BOUNDARY -> FAIL CLOSED
+                fake_rns.get_next_hop_if_name.return_value = "TCPInterface[RMAP]"
+                with mock.patch.object(RNS.Transport, "hops_to", return_value=2):
+                    handler.received_announce(wan_dest, None, None)
+                self.assertFalse(router.is_local_interest(wan_dest))
+
+                # 3. hops <= 2 with "None" -> FAIL CLOSED
+                fake_rns.get_next_hop_if_name.return_value = "None"
+                with mock.patch.object(RNS.Transport, "hops_to", return_value=1):
+                    handler.received_announce(none_dest, None, None)
+                self.assertFalse(router.is_local_interest(none_dest))
+
+                # 4. hops <= 2 with RPC exception -> FAIL CLOSED
+                fake_rns.get_next_hop_if_name.side_effect = RuntimeError("rpc down")
+                with mock.patch.object(RNS.Transport, "hops_to", return_value=1):
+                    handler.received_announce(err_dest, None, None)
+                self.assertFalse(router.is_local_interest(err_dest))
+
+                # 5. hops <= 2 on MODE_INTERNAL -> ADDED
+                fake_rns.get_next_hop_if_name.side_effect = None
+                fake_rns.get_next_hop_if_name.return_value = "UDPInterface[LoRa]"
+                with mock.patch.object(RNS.Transport, "hops_to", return_value=1):
+                    handler.received_announce(lora_dest, None, None)
+                self.assertTrue(router.is_local_interest(lora_dest))
+
+                # 6. hops == 0 on LocalInterface[...] -> ADDED
+                fake_rns.get_next_hop_if_name.return_value = "LocalInterface[rns/default]"
+                with mock.patch.object(RNS.Transport, "hops_to", return_value=0):
+                    handler.received_announce(shared_dest, None, None)
+                self.assertTrue(router.is_local_interest(shared_dest))
+
+    # ------------------------------------------------------------------
+    # 4. Progressive Backoff (30->120->360->720) + Throttle-Safe Liveness
+    # ------------------------------------------------------------------
+    def test_progressive_backoff_and_throttle_safe_inbound_liveness(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            router = _make_stub_router(tmp)
+            peer_id = RNS.Identity(create_keys=True)
+            peer_hash = RNS.Destination.hash(peer_id, LXMF.APP_NAME, "propagation")
+            peer = LXMPeer(router, peer_hash)
+            router.peers[peer_hash] = peer
+
+            # Verify progressive steps 30 -> 120 -> 360 -> 720 -> 720 (explicit cap)
+            observed = []
+            for _ in range(6):
+                peer.sync_backoff = peer._next_backoff()
+                observed.append(peer.sync_backoff)
+            self.assertEqual(observed, [30, 120, 360, 720, 720, 720])
+
+            # Inbound /offer resets sync_backoff > 0 failure backoff
+            peer.alive = False
+            peer.next_sync_attempt = time.time() + 720
+            with mock.patch.object(LXStamper, "validate_peering_key", return_value=True):
+                router.offer_request(
+                    LXMPeer.OFFER_REQUEST_PATH,
+                    [b"k", []],
+                    request_id=b"r2",
+                    link_id=b"l2",
+                    remote_identity=peer_id,
+                    requested_at=time.time(),
+                )
+            self.assertTrue(peer.alive)
+            self.assertEqual(peer.sync_backoff, 0)
+            self.assertEqual(peer.next_sync_attempt, 0)
+
+            # Active remote ERROR_THROTTLED window (sync_backoff == 0, next_sync_attempt > now) MUST be preserved!
+            throttle_until = time.time() + 300
+            peer.alive = False
+            peer.sync_backoff = 0
+            peer.next_sync_attempt = throttle_until
+            with mock.patch.object(LXStamper, "validate_peering_key", return_value=True):
+                router.offer_request(
+                    LXMPeer.OFFER_REQUEST_PATH,
+                    [b"k", []],
+                    request_id=b"r3",
+                    link_id=b"l3",
+                    remote_identity=peer_id,
+                    requested_at=time.time(),
+                )
+            self.assertTrue(peer.alive)
+            self.assertEqual(peer.sync_backoff, 0)
+            self.assertEqual(peer.next_sync_attempt, throttle_until)
+
+
+    def test_peer_serialization_unchanged_and_local_interest_writes_only_on_mutation(self):
+        with tempfile.TemporaryDirectory() as td:
+            # 1. Verify LXMPeer.to_bytes() / from_bytes() has zero schema/key changes
+            dest_hash = b"\x55" * 16
+            router = _make_stub_router(td)
+            peer = LXMPeer(router, dest_hash, sync_strategy=LXMPeer.STRATEGY_PERSISTENT)
+            peer.alive = True
+            peer.last_heard = 123456.0
+            peer.sync_backoff = 360
+            raw = peer.to_bytes()
+            restored = LXMPeer.from_bytes(raw, router)
+            self.assertEqual(restored.destination_hash, dest_hash)
+            self.assertEqual(restored.sync_backoff, 0)  # stock from_bytes does not persist transient backoff
+            self.assertEqual(restored._next_backoff(), 30)
+
+            # 2. Verify local_interest_path is written atomically ONLY on membership mutation
+            li_path = os.path.join(td, "local_interest")
+            r = _make_stub_router(td, filter_wan=True, local_interest_path=li_path)
+            save_calls = []
+            orig_save = r._save_local_interest_unlocked
+            def spy_save():
+                save_calls.append(1)
+                return orig_save()
+            r._save_local_interest_unlocked = spy_save
+
+            d1 = b"\xaa" * 16
+            # First insert mutates membership -> 1 atomic write (0600)
+            r.register_local_interest(d1)
+            self.assertEqual(len(save_calls), 1)
+            self.assertEqual(os.stat(li_path).st_mode & 0o777, 0o600)
+
+            # Re-registering existing destination only refreshes in-memory TTL -> ZERO disk writes
+            r.register_local_interest(d1)
+            r.register_local_interest(d1)
+            self.assertEqual(len(save_calls), 1)
+
+            # New destination mutates membership -> 2nd atomic write
+            d2 = b"\xbb" * 16
+            r.register_local_interest(d2)
+            self.assertEqual(len(save_calls), 2)
+
+if __name__ == "__main__":
+    unittest.main()

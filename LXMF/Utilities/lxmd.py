@@ -248,6 +248,11 @@ def apply_config():
         else:
             active_configuration["from_static_only"] = False
 
+        if "propagation" in lxmd_config and "filter_wan_inbound_by_local_interest" in lxmd_config["propagation"]:
+            active_configuration["filter_wan_inbound_by_local_interest"] = lxmd_config["propagation"].as_bool("filter_wan_inbound_by_local_interest")
+        else:
+            active_configuration["filter_wan_inbound_by_local_interest"] = False
+
         # Load various settings
         if "logging" in lxmd_config and "loglevel" in lxmd_config["logging"]:
             targetloglevel = lxmd_config["logging"].as_int("loglevel")
@@ -340,12 +345,13 @@ def program_setup(configdir = None, rnsconfigdir = None, run_pn = False, on_inbo
         else:
             configdir = RNS.Reticulum.userdir+"/.lxmd"
 
-    configpath   = configdir+"/config"
-    ignoredpath  = configdir+"/ignored"
-    allowedpath  = configdir+"/allowed"
-    identitypath = configdir+"/identity"
-    storagedir   = configdir+"/storage"
-    lxmdir       = storagedir+"/messages"
+    configpath        = configdir+"/config"
+    ignoredpath       = configdir+"/ignored"
+    allowedpath       = configdir+"/allowed"
+    identitypath      = configdir+"/identity"
+    localinterestpath = configdir+"/local_interest"
+    storagedir        = configdir+"/storage"
+    lxmdir            = storagedir+"/messages"
 
     if not os.path.isdir(storagedir): os.makedirs(storagedir)
     if not os.path.isdir(lxmdir):     os.makedirs(lxmdir)
@@ -422,6 +428,8 @@ def program_setup(configdir = None, rnsconfigdir = None, run_pn = False, on_inbo
         static_peers = active_configuration["static_peers"],
         from_static_only = active_configuration["from_static_only"],
         pn_stamp_throttle = active_configuration["propagation_stamp_throttle"],
+        filter_wan_inbound_by_local_interest = active_configuration["filter_wan_inbound_by_local_interest"],
+        local_interest_path = localinterestpath,
         name = active_configuration["node_name"])
     
     message_router.register_delivery_callback(lxmf_delivery)

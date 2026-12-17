@@ -42,7 +42,8 @@ class LXMPeer:
     # link fails to establish, add this
     # amount off time to wait before the
     # next sync is attempted.
-    SYNC_BACKOFF_STEP = 12*60
+    SYNC_BACKOFF_STEP  = 12*60
+    SYNC_BACKOFF_STEPS = (30, 120, 360, 720)
 
     # How long to wait for an answer to
     # peer path requests before deferring
@@ -219,6 +220,9 @@ class LXMPeer:
         self.destination_hash = destination_hash
         self.resolve_identity()
 
+    def _next_backoff(self):
+        return next((s for s in LXMPeer.SYNC_BACKOFF_STEPS if s > self.sync_backoff), LXMPeer.SYNC_BACKOFF_STEPS[-1])
+
     def resolve_identity(self):
         self.identity = RNS.Identity.recall(self.destination_hash)
         if self.identity != None: self.destination = RNS.Destination(self.identity, RNS.Destination.OUT, RNS.Destination.SINGLE, APP_NAME, "propagation")
@@ -303,7 +307,7 @@ class LXMPeer:
                 time.sleep(LXMPeer.PATH_REQUEST_GRACE)
 
             if not RNS.Transport.has_path(self.destination_hash):
-                self.sync_backoff += LXMPeer.SYNC_BACKOFF_STEP
+                self.sync_backoff = self._next_backoff()
                 self.next_sync_attempt = time.time() + self.sync_backoff
                 self.alive = False
                 RNS.log(f"Path request was not answered, retrying sync with peer {RNS.prettyhexrep(self.destination_hash)} later", RNS.LOG_DEBUG)
@@ -327,7 +331,7 @@ class LXMPeer:
 
                         if self.state == LXMPeer.IDLE:
                             RNS.log("Establishing link for sync to peer "+RNS.prettyhexrep(self.destination_hash)+"...", RNS.LOG_DEBUG)
-                            self.sync_backoff += LXMPeer.SYNC_BACKOFF_STEP
+                            self.sync_backoff = self._next_backoff()
                             self.next_sync_attempt = time.time() + self.sync_backoff
                             self.link = RNS.Link(self.destination, established_callback = self.link_established, closed_callback = self.link_closed)
                             self.state = LXMPeer.LINK_ESTABLISHING
