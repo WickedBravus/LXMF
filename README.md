@@ -8,7 +8,7 @@
 
 ---
 
-## Why This Fork Exists
+## Why This Fork Exists (And I am glad it does because it appears to have solved all my problems)
 
 During continuous 24/7 operation of `lxmd` Propagation Nodes on resource-constrained ARM hardware (**Raspberry Pi CM3** and **Raspberry Pi 4** gateways deployed across **Location A** and **Location B**, bridging LoRa RF meshes with public TCP backbone hubs such as `rmap.world:4242`), field diagnostics surfaced two distinct classes of failure:
 
