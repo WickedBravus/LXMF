@@ -1,59 +1,48 @@
 # LXMF 1.3.2 Fork Technical Audit & Patch Notes
 
 **Upstream Base:** `markqvist/LXMF` `v1.3.2` (`15ca16fc37e7992cbc6c18cc936479befebad91c`)  
-**Patched Fork HEAD:** `WickedBravus/LXMF` `master` (`3702d187c7abbeade13d3447a80621bb020905b3`)  
-**Total Footprint:** **3 files changed, 99 insertions(+), 21 deletions(-)**  
-**Wire Compatibility:** 100% protocol-compatible with stock LXMF 1.3.2 and Reticulum (`RNS`) peers; zero new dependencies.
+**Patched Fork:** `WickedBravus/LXMF` `master` (`4a2fa1e293b383744c2bc0ad8ec52ef940a0456b`)  
+**Wire Compatibility:** 100% protocol-compatible with stock LXMF 1.3.2 and stock Reticulum (`RNS`); zero new dependencies; zero `RNS` fork.
 
 ---
 
 ## Executive Summary
 
-During multi-node field operation of LXMF 1.3.2 Propagation Nodes across constrained Raspberry Pi hardware (Lisbon + Rome nodes peered statically and via autopeering over LoRa and `rmap.world:4242`), we encountered recurring peer wedging, silent sync deadlocks after cold boots, false `Unreachable` states, bypassed `max_inbound_syncs` limits, memory leaks in link tracking, and asymmetric routing blackholes after upstream WAN TCP disconnects.
+During 24/7 multi-node field operation of LXMF 1.3.2 Propagation Nodes on constrained ARM hardware (Raspberry Pi CM3 and Raspberry Pi 4 gateways deployed across Location A and Location B, peered statically and via `autopeer = yes` over LoRa and public TCP hubs such as `rmap.world:4242`), live `lxmd` logs, `lxmd --peers` snapshots, and source audits uncovered:
 
-Tracing live `lxmd` logs, `lxmd --peers` snapshots, and `LXMPeer.py` / `LXMRouter.py` source code uncovered **9 distinct bugs in upstream LXMF 1.3.2** plus **1 operational enhancement** (`SIGHUP` zero-downtime re-announce).
+- **Batch 1 (`1a5f238`, `2d380b3`, `3702d18`):** 9 core bugs in upstream LXMF 1.3.2 plus 1 operational `SIGHUP` re-announce handler.
+- **Batch 2 (`4a2fa1e`):** 4 scalability & public-testnet survival patches targeting `tmpfs` 4 KB page amplification, CM3/Pi 4 stamp-validation CPU exhaustion, unsolicited WAN propagation floods from public hubs (`rmap.world`), and runaway linear peer sync backoff.
 
-| # | Category | Summary | File(s) | Commit |
-|---|---|---|---|---|
-| **1** | Concurrency / Accounting | Reference-count concurrent PN stamp validation jobs instead of overwriting a single timestamp | `LXMF/LXMRouter.py` | `1a5f238` |
-| **2** | Rate Limiting / DoS Guard | Record accept-all offers (`return True`) in `accepted_offer_links` so `max_inbound_syncs` is enforced | `LXMF/LXMRouter.py` | `1a5f238` |
-| **3** | Access Control | Enforce `from_static_only` before throttle/busy checks so non-static peers receive `ERROR_NO_ACCESS` | `LXMF/LXMRouter.py` | `1a5f238` |
-| **4** | State Machine / Link Leak | Tear down `self.link`, reset `self.state = IDLE`, and handle all error codes in `offer_response()` | `LXMF/LXMPeer.py` | `1a5f238` |
-| **5** | Peer Liveness / CLI UX | Update `last_sync_attempt` only when a sync actually starts; clear backoff on manual `lxmd --sync` | `LXMF/LXMPeer.py`, `LXMF/LXMRouter.py` | `1a5f238` |
-| **6** | Crash Fix | Add missing `return` after aborting in `resource_concluded()` when transfer list is `None` | `LXMF/LXMPeer.py` | `1a5f238` |
-| **7** | Input Validation | Fix boolean logic bugs (`and` vs `or`, `type(data[0] == float)`) in inbound msgpack payload checks | `LXMF/LXMRouter.py` | `1a5f238` |
-| **8** | Memory Leak | Evict inactive inbound link IDs from `validated_peer_links` during `clean_links()` | `LXMF/LXMRouter.py` | `1a5f238` |
-| **9** | Cold-Boot Sync Deadlock | Fix `self.destination == None` deadlock after identity recall + `peer in self.static_peers` type mismatch | `LXMF/LXMPeer.py`, `LXMF/LXMRouter.py` | `2d380b3` |
-| **10** | Operational Feature | Thread-safe POSIX `SIGHUP` handler in `lxmd` for zero-downtime delivery + propagation re-announce | `LXMF/Utilities/lxmd.py` | `3702d18` |
+| # | Batch | Category | Summary | File(s) | Commit |
+|---|---|---|---|---|---|
+| **1** | 1 | Concurrency / Accounting | Reference-count concurrent PN stamp validation jobs instead of overwriting a single timestamp | `LXMF/LXMRouter.py` | `1a5f238` |
+| **2** | 1 | Rate Limiting / DoS Guard | Record accept-all offers (`return True`) in `accepted_offer_links` so `max_inbound_syncs` is enforced | `LXMF/LXMRouter.py` | `1a5f238` |
+| **3** | 1 | Access Control | Enforce `from_static_only` before throttle/busy checks so non-static peers receive `ERROR_NO_ACCESS` | `LXMF/LXMRouter.py` | `1a5f238` |
+| **4** | 1 | State Machine / Link Leak | Tear down `self.link`, reset `self.state = IDLE`, and handle all error codes in `offer_response()` | `LXMF/LXMPeer.py` | `1a5f238` |
+| **5** | 1 | Peer Liveness / CLI UX | Update `last_sync_attempt` only when a sync actually starts; clear backoff on manual `lxmd --sync` | `LXMF/LXMPeer.py`, `LXMF/LXMRouter.py` | `1a5f238` |
+| **6** | 1 | Crash Fix | Add missing `return` after aborting in `resource_concluded()` when transfer list is `None` | `LXMF/LXMPeer.py` | `1a5f238` |
+| **7** | 1 | Input Validation | Fix boolean logic bugs (`and` vs `or`, `type(data[0] == float)`) in inbound msgpack payload checks | `LXMF/LXMRouter.py` | `1a5f238` |
+| **8** | 1 | Memory Leak | Evict inactive inbound link IDs from `validated_peer_links` during `clean_links()` | `LXMF/LXMRouter.py` | `1a5f238` |
+| **9** | 1 | Cold-Boot Sync Deadlock | Fix `self.destination == None` deadlock after identity recall + `peer in self.static_peers` type mismatch | `LXMF/LXMPeer.py`, `LXMF/LXMRouter.py` | `2d380b3` |
+| **10** | 1 | Operational Feature | Thread-safe POSIX `SIGHUP` handler in `lxmd` for zero-downtime delivery + propagation re-announce | `LXMF/Utilities/lxmd.py` | `3702d18` |
+| **11** | 2 | Storage / `tmpfs` Quota | Track physical allocated bytes (`st_blocks * 512`) in `entry[7]` while keeping logical wire bytes in `entry[3]` | `LXMF/LXMRouter.py` | `4a2fa1e` |
+| **12** | 2 | Stamp CPU DoS / LRUs | Split bounded `OrderedDict` LRUs (`invalid_stamp_ids`, `filtered_nonlocal_ids`) + single-pool 64-chunk early-abort validation | `LXMF/LXStamper.py`, `LXMF/LXMRouter.py` | `4a2fa1e` |
+| **13** | 2 | WAN Local-Interest Filter | Opt-in interface-aware WAN drop-before-stamp filter + atomic `0600` `~/.lxmd/local_interest` persistence | `LXMF/LXMRouter.py`, `LXMF/Handlers.py`, `LXMF/Utilities/lxmd.py` | `4a2fa1e` |
+| **14** | 2 | Backoff & Liveness | Capped progressive sync backoff (`30 / 120 / 360 / 720s`) + throttle-safe inbound peer liveness refresh | `LXMF/LXMPeer.py`, `LXMF/LXMRouter.py` | `4a2fa1e` |
 
 ---
 
-## Detailed Change Breakdown
+## Batch 1 — Core Bug Fixes & `SIGHUP` Handler
 
 ### Bug 1 — Concurrent PN Stamp Validation Tracking Clobber (`LXMRouter.py`)
 **Commit:** `1a5f238`  
-**Locations:** `LXMRouter.offer_request()` (~L2625) and `LXMRouter.propagation_resource_concluded()` (~L2751–2775)
+**Locations:** `LXMRouter.offer_request()` and `LXMRouter.propagation_resource_concluded()`
 
 #### Root Cause
 `self.validating_pn_stamps_from` mapped `remote_hash -> time.time()`. When `propagation_static_peer_sequential = False` (default) allowed two sync transfers from the same static peer to overlap, the second transfer overwrote the single dictionary entry. When the first job finished, `self.validating_pn_stamps_from.pop(remote_hash)` removed the entry while the second job was still validating — allowing other peers to bypass sequential stamp validation and causing the second job's `finally` block to raise `KeyError` (`Failed to remove PN stamp validation job from sequential tracking`).
 
 #### Exact Change
-```python
-# Before
-self.validating_pn_stamps_from[remote_hash] = time.time()
-...
-try: self.validating_pn_stamps_from.pop(remote_hash)
-except Exception as e: RNS.log(...)
-
-# After
-self.validating_pn_stamps_from[remote_hash] = self.validating_pn_stamps_from.get(remote_hash, 0) + 1
-...
-if remote_hash in self.validating_pn_stamps_from:
-    self.validating_pn_stamps_from[remote_hash] -= 1
-    if self.validating_pn_stamps_from[remote_hash] <= 0:
-        self.validating_pn_stamps_from.pop(remote_hash)
-```
-`offer_request()` now sums active batch counts under `self.sequential_validation_lock` (`validating_batches = sum(self.validating_pn_stamps_from.values())`).
+Replaced the timestamp entry with a per-peer integer reference count incremented under `self.sequential_validation_lock` and decremented/popped in `finally:`. `offer_request()` sums `self.validating_pn_stamps_from.values()`.
 
 #### Verified Case
 Observed on Raspberry Pi propagation nodes receiving overlapping stamp batches from static peers (`Failed to remove PN stamp validation job from sequential tracking` in `journalctl -u lxmd` and premature concurrent stamp validation spikes on 4-core ARM CPUs). After patching, batch counts stay accurate under concurrent static-peer syncs and zero `KeyError` entries appear.
@@ -62,30 +51,25 @@ Observed on Raspberry Pi propagation nodes receiving overlapping stamp batches f
 
 ### Bug 2 — Accept-All Offers Bypassed `max_inbound_syncs` (`LXMRouter.py`)
 **Commit:** `1a5f238`  
-**Location:** `LXMRouter.offer_request()` (~L2674)
+**Location:** `LXMRouter.offer_request()`
 
 #### Root Cause
 When an inbound peer offered messages and the local node wanted *some* of them (returning `wanted_ids`), `offer_request()` recorded `self.accepted_offer_links[link_id] = self.OFFER_ACCEPTED`. However, when the local node wanted *all* offered messages (`len(wanted_ids) == len(transient_ids)`, returning `True`), that line was missing. As a result, `propagation_resource_advertised()` never transitioned accept-all syncs to `OFFER_TRANSFERRING`, leaving `propagation_resources_transferring == 0` and completely bypassing `max_inbound_syncs`.
 
 #### Exact Change
-```python
-elif len(wanted_ids) == len(transient_ids):
-    RNS.log(f"Accepted all {len(wanted_ids)} offered message{'s' if len(wanted_ids) != 1 else ''} from {RNS.prettyhexrep(remote_hash)}", RNS.LOG_DEBUG)
-    with self.accepted_offer_links_lock: self.accepted_offer_links[link_id] = self.OFFER_ACCEPTED
-    return True
-```
+Added `with self.accepted_offer_links_lock: self.accepted_offer_links[link_id] = self.OFFER_ACCEPTED` before `return True`.
 
 #### Verified Case
-Freshly booted or empty-vault propagation nodes accept 100% of offered messages from newly discovered peers (`return True`). On stock 1.3.2, `max_inbound_syncs = 2` was bypassed during cold-boot catch-up, allowing simultaneous multi-hundred-message transfers to saturate CPU/RAM. With the fix, accept-all transfers increment `propagation_resources_transferring` identically to partial transfers and obey `max_inbound_syncs`.
+Freshly booted or empty-vault propagation nodes accept 100% of offered messages from newly discovered peers (`return True`). On stock 1.3.2, `max_inbound_syncs = 2` was bypassed during cold-boot catch-up, allowing simultaneous multi-hundred-message transfers to saturate CPU/RAM. With the fix, accept-all transfers obey `max_inbound_syncs` identically to partial transfers.
 
 ---
 
 ### Bug 3 — `from_static_only` Evaluated After Throttle/Busy Checks (`LXMRouter.py`)
 **Commit:** `1a5f238`  
-**Location:** `LXMRouter.offer_request()` (~L2621)
+**Location:** `LXMRouter.offer_request()`
 
 #### Root Cause
-`if self.from_static_only` ran *after* sequential-validation busy checks and `max_inbound_syncs` throttle checks. When a static-only propagation node was busy validating stamps or already handling `max_inbound_syncs`, unauthorized non-static peers received `ERROR_THROTTLED` instead of `ERROR_NO_ACCESS`. Receiving `ERROR_THROTTLED` caused remote peers to keep retrying indefinitely instead of unpeering cleanly.
+`if self.from_static_only` ran *after* sequential-validation busy checks and `max_inbound_syncs` throttle checks. When a static-only propagation node was busy validating stamps or already handling `max_inbound_syncs`, unauthorized non-static peers received `ERROR_THROTTLED` instead of `ERROR_NO_ACCESS`, causing remote peers to retry indefinitely instead of unpeering cleanly.
 
 #### Exact Change
 Moved the `from_static_only` check immediately after `remote_hash` is resolved, before any busy/throttle checks.
@@ -97,30 +81,30 @@ Unit-tested with a `from_static_only=True` router while a validation batch was a
 
 ### Bug 4 — Link Leaks, State Wedging, and Unhandled Error Codes in `offer_response()` (`LXMPeer.py`)
 **Commit:** `1a5f238`  
-**Location:** `LXMPeer.offer_response()` (~L420–486)
+**Location:** `LXMPeer.offer_response()`
 
 #### Root Cause
 Three related defects in `LXMPeer.offer_response()`:
 1. `ERROR_NO_ACCESS` and `ERROR_THROTTLED` returned without tearing down `self.link` or resetting `self.state = LXMPeer.IDLE`. Peers remained stuck in `RESPONSE_RECEIVED` with leaked open RNS links until inactivity timeout.
 2. `ERROR_INVALID_KEY`, `ERROR_INVALID_DATA`, `ERROR_INVALID_STAMP`, and unexpected/`None` responses had no `elif` branch and fell directly into the `else:` block assuming `response` was a `list` of transient IDs, raising `TypeError` inside the request callback and leaving the peer wedged.
-3. `response == False` / `response == True` used loose equality (`==`) instead of identity (`is False` / `is True`) — risky in Python where `0 == False` and `1 == True`.
+3. `response == False` / `response == True` used loose equality (`==`) instead of identity (`is False` / `is True`).
 
 #### Exact Change
 - Tear down `self.link` and reset `self.link = None; self.state = LXMPeer.IDLE` on `ERROR_NO_ACCESS` and `ERROR_THROTTLED`.
 - Explicitly handle `ERROR_INVALID_KEY` (clearing `self.peering_key = None` so the node regenerates a valid stamp), `ERROR_INVALID_DATA`, and `ERROR_INVALID_STAMP` with full teardown/reset.
-- Use `response is False`, `response is True`, `elif type(response) == list:`, and a final `else:` fallback that logs and tears down cleanly instead of raising `TypeError`.
+- Use `response is False`, `response is True`, `elif type(response) == list:`, and a final `else:` fallback that logs and tears down cleanly.
 
 #### Verified Case
-Observed in production whenever remote propagation nodes returned `ERROR_THROTTLED` during busy stamp validation windows (such as Rome's `Propagation offer from node ... postponed, already validating N PN stamp batches`): stock 1.3.2 peers stalled with unhandled message backlogs and dangling links until link timeout. Patched peers cleanly reset to `IDLE`, release the link immediately, and resume smoothly after backoff.
+Observed in production whenever remote propagation nodes returned `ERROR_THROTTLED` during busy stamp validation windows (e.g., Location B node reporting `Propagation offer from node ... postponed, already validating N PN stamp batches`). Patched peers cleanly reset to `IDLE`, release the link immediately, and resume smoothly after backoff.
 
 ---
 
 ### Bug 5 — Premature `last_sync_attempt` Timestamp & Ignored Manual `--sync` Backoff (`LXMPeer.py`, `LXMRouter.py`)
 **Commit:** `1a5f238`  
-**Locations:** `LXMPeer.sync()` (~L271, L296) and `LXMRouter.peer_sync_request()` (~L951)
+**Locations:** `LXMPeer.sync()` and `LXMRouter.peer_sync_request()`
 
 #### Root Cause
-1. `LXMPeer.sync()` unconditionally executed `self.last_sync_attempt = time.time()` at line 1 — *before* checking whether `sync_time_reached` was true or whether stamp costs were known. Because `LXMPeer.state` / availability diagnostics compare `last_sync_attempt` against `last_heard`, every postponed sync loop overwrote `last_sync_attempt` with the current time, falsely flagging healthy throttled/backed-off peers as `Unreachable`.
+1. `LXMPeer.sync()` unconditionally executed `self.last_sync_attempt = time.time()` at line 1 — *before* checking whether `sync_time_reached` was true or whether stamp costs were known. Because peer availability diagnostics compare `last_sync_attempt` against `last_heard`, every postponed sync loop falsely flagged healthy throttled/backed-off peers as `Unreachable`.
 2. Calling `lxmd --sync <hash>` invoked `self.peers[data].sync()` without clearing `next_sync_attempt` or `sync_backoff`, so manual operator sync requests were silently postponed whenever the peer was in backoff.
 
 #### Exact Change
@@ -128,13 +112,13 @@ Observed in production whenever remote propagation nodes returned `ERROR_THROTTL
 - In `LXMRouter.peer_sync_request()`, reset `self.peers[data].next_sync_attempt = 0` and `self.peers[data].sync_backoff = 0` before calling `self.peers[data].sync()`.
 
 #### Verified Case
-Directly observed via `lxmd --peers` and `lxmd --sync <hash>` on Lisbon and Rome Pis: previously, running `lxmd --sync` on a backed-off peer printed `Sync requested for peer <...>` and did nothing until the backoff timer expired, while healthy peers flipped to `Unreachable` purely due to postponed sync checks. After patching, manual `lxmd --sync` initiates immediately and peer liveness stays accurate.
+Directly observed via `lxmd --peers` and `lxmd --sync <hash>` across Pi 4 and CM3 nodes in Location A and Location B: manual `lxmd --sync` now initiates immediately and peer liveness stays accurate.
 
 ---
 
 ### Bug 6 — Missing `return` on Abort in `resource_concluded()` (`LXMPeer.py`)
 **Commit:** `1a5f238`  
-**Location:** `LXMPeer.resource_concluded()` (~L528)
+**Location:** `LXMPeer.resource_concluded()`
 
 #### Root Cause
 When `self.currently_transferring_messages == None`, `resource_concluded()` logged `"Aborting."`, tore down the link, and reset `self.state = LXMPeer.IDLE` — then omitted `return`, immediately falling into `for transient_id in self.currently_transferring_messages:` and crashing with `TypeError: 'NoneType' object is not iterable`.
@@ -142,19 +126,16 @@ When `self.currently_transferring_messages == None`, `resource_concluded()` logg
 #### Exact Change
 Added `return` right after resetting `self.state = LXMPeer.IDLE`.
 
-#### Verified Case
-Verified via unit test invoking `resource_concluded()` with `currently_transferring_messages = None`: stock 1.3.2 raised `TypeError`; patched fork aborts cleanly without exception.
-
 ---
 
 ### Bug 7 — Broken Payload Validation Guards (`LXMRouter.py`)
 **Commit:** `1a5f238`  
-**Locations:** `LXMRouter.offer_request()` (~L2646) and `LXMRouter.propagation_resource_concluded()` (~L2691)
+**Locations:** `LXMRouter.offer_request()` and `LXMRouter.propagation_resource_concluded()`
 
 #### Root Cause
 Two Python expression bugs in untrusted remote payload validation:
-1. `if type(data) != list and len(data) < 2:` used `and` instead of `or`. A 1-element list passed (`type(data) != list` was `False`) and crashed with `IndexError` on `data[1]`; a non-sequence (e.g., `int` or `None`) crashed with `TypeError` inside `len(data)`. It also never verified `type(transient_ids) == list`.
-2. `type(data[0] == float)` evaluated `type(False)` (`<class 'bool'>`, which is always truthy!) instead of checking whether `data[0]` was a `float` (or `int` timestamp).
+1. `if type(data) != list and len(data) < 2:` used `and` instead of `or` and never checked `type(transient_ids) == list`.
+2. `type(data[0] == float)` evaluated `type(False)` (`<class 'bool'>`, always truthy) instead of checking whether `data[0]` was a numeric timestamp.
 
 #### Exact Change
 ```python
@@ -167,61 +148,37 @@ if type(transient_ids) != list: return LXMPeer.ERROR_INVALID_DATA
 if type(data) == list and len(data) == 2 and (type(data[0]) == float or type(data[0]) == int) and type(data[1]) == list:
 ```
 
-#### Verified Case
-Verified with fuzz/malformed msgpack payloads (`None`, `123`, `[b"only_key"]`, `[b"key", "not_a_list"]`, `["not_a_float", []]`): stock 1.3.2 raised `IndexError`/`TypeError` or accepted non-numeric timestamps; patched fork cleanly returns `ERROR_INVALID_DATA` or ignores malformed frames.
-
 ---
 
 ### Bug 8 — Unbounded Memory Growth in `validated_peer_links` (`LXMRouter.py`)
 **Commit:** `1a5f238`  
-**Location:** `LXMRouter.clean_links()` (~L1098)
+**Location:** `LXMRouter.clean_links()`
 
 #### Root Cause
-`self.validated_peer_links` caches validated inbound propagation link IDs, but `clean_links()` only removed entries while iterating `self.direct_links` (outbound delivery links). Closed inbound propagation links were never evicted from `validated_peer_links`, leaking entries indefinitely over long uptimes on 24/7 Raspberry Pi nodes.
+`self.validated_peer_links` cached validated inbound propagation link IDs, but `clean_links()` only evicted entries while iterating outbound `self.direct_links`. Closed inbound propagation links leaked indefinitely over long uptimes on 24/7 Raspberry Pi nodes.
 
 #### Exact Change
-```python
-inactive_validated = []
-for link_id in list(self.validated_peer_links.keys()):
-    if not link_id in active_link_ids: inactive_validated.append(link_id)
-
-for link_id in inactive_validated:
-    self.validated_peer_links.pop(link_id, None)
-```
-
-#### Verified Case
-Verified via unit test inserting stale inbound link IDs into `validated_peer_links` and running `clean_links()`: entries absent from `active_link_ids` are now pruned alongside `accepted_offer_links`.
+Evict all `validated_peer_links` keys absent from `active_link_ids` during `clean_links()`.
 
 ---
 
 ### Bug 9 — Cold-Boot Static Peer Sync Deadlock (`LXMPeer.py`, `LXMRouter.py`)
 **Commit:** `2d380b3`  
-**Locations:** `LXMPeer.generate_peering_key()` (~L260), `LXMPeer.sync()` (~L314), `LXMRouter.enable_propagation()` (~L710), and `LXMRouter.peer()` (~L2365)
+**Locations:** `LXMPeer.generate_peering_key()`, `LXMPeer.sync()`, `LXMRouter.enable_propagation()`, and `LXMRouter.peer()`
 
 #### Root Cause (Compound 3-Part Bug)
-On a cold boot (e.g., fresh `/run` tmpfs or cleared Reticulum path/identity cache with configured `static_peers`), a peer entered a **permanent sync deadlock**:
-1. **`LXMRouter.py:710` type mismatch:** `if peer in self.static_peers:` compared an `LXMPeer` object against `self.static_peers` (a list of `bytes` destination hashes). That comparison was **always `False`**, so `LXMRouter` never awaited paths or resolved unknown identities for static peers on startup.
-2. **`LXMPeer.generate_peering_key()` + `LXMPeer.sync()` deadlock:** When the peer's announce later arrived, `generate_peering_key()` called `self.identity = RNS.Identity.recall(self.destination_hash)` **without** creating `self.destination`. Then `LXMPeer.sync()` ran:
-   ```python
-   if self.identity == None:
-       self.identity = RNS.Identity.recall(self.destination_hash)
-       if self.identity != None:
-           self.destination = RNS.Destination(...)
-   if self.destination != None:
-       ...
-   else:
-       RNS.log("...since its identity could not be recalled")
-   ```
-   Because `self.identity` was already non-`None` (set by `generate_peering_key()`), the `if self.identity == None:` block was **skipped forever**, `self.destination` stayed `None` permanently, and `sync()` falsely logged `"since its identity could not be recalled"` on every attempt — even though `RNS.Identity.recall()` and `peering_key` had both already succeeded!
-3. **`LXMRouter.peer()` announce refresh gap:** Subsequent peer announces updated `peer.alive = True` and `peer.sync_backoff = 0` without calling `peer.resolve_identity()` when `peer.destination == None`.
+On a cold boot (e.g., fresh `/run` `tmpfs` or cleared Reticulum path/identity cache with configured `static_peers`), a peer entered a **permanent sync deadlock**:
+1. **`LXMRouter.enable_propagation()` type mismatch:** `if peer in self.static_peers:` compared an `LXMPeer` object against `self.static_peers` (a list of `bytes` destination hashes) — always `False`.
+2. **`LXMPeer.generate_peering_key()` + `LXMPeer.sync()` deadlock:** `generate_peering_key()` set `self.identity = RNS.Identity.recall(self.destination_hash)` without constructing `self.destination`. `LXMPeer.sync()` only constructed `self.destination` inside `if self.identity == None:`, leaving `self.destination` permanently `None` and logging `"since its identity could not be recalled"` forever even though `peering_key` had already been generated.
+3. **`LXMRouter.peer()` announce refresh gap:** Subsequent announces updated `alive` and cleared `sync_backoff` without calling `peer.resolve_identity()` when `peer.destination == None`.
 
 #### Exact Change
-- **`LXMPeer.generate_peering_key()` & `LXMPeer.sync()`:** Construct `self.destination` whenever `self.destination == None and self.identity != None` (decoupled from `if self.identity == None:`).
-- **`LXMRouter.py:710`:** Fix `if peer in self.static_peers:` → `if peer.destination_hash in self.static_peers:`.
-- **`LXMRouter.peer()`:** Call `peer.resolve_identity()` on incoming peer announces if `peer.identity == None or peer.destination == None`.
+- Construct `self.destination` whenever `self.destination == None and self.identity != None` in both `generate_peering_key()` and `sync()`.
+- Fix `if peer in self.static_peers:` → `if peer.destination_hash in self.static_peers:`.
+- Call `peer.resolve_identity()` on incoming peer announces if `peer.identity == None or peer.destination == None`.
 
 #### Verified Case
-Directly reproduced on a cold-booted Lisbon Raspberry Pi (`<59da2ff8...>`) peered statically to Nebra (`<9d100053...>`) and Rome (`<a7bad010...>`). On stock 1.3.2, `lxmd --peers` showed `Sync key: Generated` alongside `0 offered / 0 outgoing` while `journalctl -u lxmd` repeated `Could not sync with peer ... since its identity could not be recalled` indefinitely. Immediately after deploying `2d380b3`, both static peers initialized `self.destination` on boot and synced thousands of messages cleanly (97.8%–98.5% acceptance rate).
+Reproduced on a cold-booted Pi 4 gateway in Location A peered statically to a CM3 Pi gateway in Location A and a Pi 4 node in Location B: stock 1.3.2 showed `Sync key: Generated` with `0 offered / 0 outgoing` indefinitely. Immediately after deploying `2d380b3`, both static peers initialized `self.destination` on boot and synced thousands of messages cleanly (97.8%–98.5% acceptance rate).
 
 ---
 
@@ -229,27 +186,102 @@ Directly reproduced on a cold-booted Lisbon Raspberry Pi (`<59da2ff8...>`) peere
 **Commit:** `3702d18`  
 **Locations:** `lxmd.py` (`program_setup`, `_handle_sighup`, `_process_reannounce_if_requested`)
 
-#### Motivation / Problem Observed
-Public TCP backbone hubs (e.g., `rmap.world:4242`) periodically drop/reset client TCP sockets. With LoRa-friendly `announce_interval = 360` (6 hours), after `rnsd` reconnects to `rmap.world`, the hub has dropped the inbound routing path to the Pi until the Pi's next announce. We observed this directly between Rome (`<a7bad010...>`) and Lisbon (`<59da2ff8...>`): `Rome → Lisbon` linked in `148ms`, while `Lisbon → Rome` timed out for 20+ minutes until Rome re-announced (immediately restoring `2 hops away` and draining 226 queued messages).
-
-Restarting `lxmd.service` on every WAN hiccup works, but aborts active transfers, loses in-memory peer sync backoff/stats, and restarts stamp validation queues. Adding a POSIX `SIGHUP` handler lets systemd (`systemctl reload lxmd`) trigger an immediate delivery + propagation re-announce with **zero downtime** and zero dropped transfers.
+#### Motivation
+Public TCP backbone hubs (`rmap.world:4242`) periodically drop/reset client TCP sockets. With LoRa-friendly `announce_interval = 360` (6 hours), after `rnsd` reconnects, the hub no longer holds an inbound route to the edge Pi until the next announce. Restarting `lxmd.service` aborts active transfers and drops in-memory peer stats; `SIGHUP` enables `systemctl reload lxmd` to re-announce delivery + propagation destinations safely on the main loop thread with **zero downtime**.
 
 #### Exact Change
-- Registered `signal.signal(signal.SIGHUP, _handle_sighup)` (guarded by `if hasattr(signal, "SIGHUP"):` for cross-platform safety).
-- Signal handler does nothing except `reannounce_event.set()` (async-signal-safe; no RNS calls or locks inside the signal handler).
-- Main loop replaces `time.sleep(1)` with `if reannounce_event.wait(timeout=1.0): _process_reannounce_if_requested()`, executing `message_router.announce(lxmf_destination.hash)` and `message_router.announce_propagation_node()` safely on the main thread, updating `last_peer_announce` / `last_node_announce` so scheduled timers stay in sync.
+Registered an async-signal-safe `signal.SIGHUP` handler that only calls `reannounce_event.set()`. The main loop waits on `reannounce_event.wait(timeout=1.0)` and executes `message_router.announce(...)` and `message_router.announce_propagation_node()` on the main thread, updating scheduled announce timestamps.
 
-#### Verified Case
-1. Virtualized POSIX signal test suite (`os.kill(pid, signal.SIGHUP)`) verified:
-   - Propagation + delivery node re-announces both destinations and updates both timestamps.
-   - Delivery-only node (`propagation_node=False`) re-announces delivery only without error.
-   - Burst of 5 rapid `SIGHUP` signals coalesces safely into a single main-thread execution.
-   - Router exceptions inside `_process_reannounce_if_requested()` are logged cleanly without terminating `lxmd`.
-2. Paired with systemd `ExecReload=/bin/kill -HUP $MAINPID` and automated WAN-drop detection (with 5s settle debounce and 15m cooldown).
+---
+
+## Batch 2 — Public-Testnet (`rmap.world`) Scalability & Survival Patches
+
+### Patch 11 — Physical Block Storage Accounting (`st_blocks * 512`) Without Breaking Wire Limits (`LXMRouter.py`)
+**Commit:** `4a2fa1e`  
+**Locations:** `LXMRouter._allocated_file_bytes()`, `_entry_allocated_size()`, `enable_propagation()`, `lxmf_propagation()`, `message_storage_size()`, `clean_message_store()`, `get_weight()`
+
+#### Root Cause
+RAM-backed propagation vaults (`/run/lxmd-vault` on Linux `tmpfs`) allocate space in 4 KB pages. Under high-volume `rmap.world` peering (e.g., 16,000+ overnight propagation messages averaging ~500–900 bytes each), physical page allocation runs **4×–8× higher** than logical `os.path.getsize()` totals — exhausting a 64 MB `tmpfs` (`ENOSPC`) when `message_storage_size()` only reports ~10–14 MB.
+
+#### Exact Change
+- Preserved `propagation_entries[tid][3]` as **logical byte size** so `get_size()` and `LXMPeer.sync()` wire transfer/sync limits (`propagation_sync_max_accepted_size`) remain 100% unchanged.
+- Appended `entry[7]` storing physical allocated bytes (`st.st_blocks * 512 if st.st_blocks > 0 else st.st_size`) computed from the single `os.stat()` call in `enable_propagation()` and right after closing the file handle in `lxmf_propagation()`.
+- Updated `message_storage_size()`, `clean_message_store()`, and `get_weight()` to use `_entry_allocated_size(entry)` (`entry[7] if len(entry) > 7 else entry[3]`).
+
+---
+
+### Patch 12 — CM3-Safe Split Bounded LRUs & Chunked Invalid-Stamp Early Abort (`LXStamper.py`, `LXMRouter.py`)
+**Commit:** `4a2fa1e`  
+**Locations:** `LXStamper.validate_pn_stamps*()`, `LXMRouter.__init__()`, `offer_request()`, `propagation_resource_concluded()`
+
+#### Root Cause
+On constrained ARM nodes (CM3 / Pi 4), peers repeatedly re-offered transient IDs whose stamps had already failed validation (or had already been dropped as non-local WAN traffic). In addition, a single large batch of invalid stamps triggered a full `multiprocessing.Pool.starmap()` across the entire batch before rejecting it, pinning all CPU cores for minutes.
+
+#### Exact Change
+- Added two separate bounded `OrderedDict` LRUs guarded by `self.inbound_filter_lru_lock`:
+  - `self.invalid_stamp_ids` (cap `4,096`)
+  - `self.filtered_nonlocal_ids` (cap `16,384`, mapping `transient_id -> destination_hash`)
+- `offer_request()` skips transient IDs present in either LRU in O(1) (calling `move_to_end`).
+- Extended `LXStamper.validate_pn_stamps()` with backwards-compatible optional parameters `max_consecutive_invalid=None, return_invalid_ids=False`:
+  - Sequential path aborts after `PN_STAMP_MAX_CONSECUTIVE_INVALID = 10` consecutive invalid stamps.
+  - Pooled path (`> PN_VALIDATION_POOL_MIN_SIZE`) spawns **one** `multiprocessing.Pool` and submits `PN_VALIDATION_CHUNK_SIZE = 64` chunks inside that single pool, breaking early once `>= 10` consecutive invalid stamps occur.
+  - Returns **only** actually-validated invalid `transient_id`s (never adding the unvalidated tail to `invalid_stamp_ids`).
+
+---
+
+### Patch 13 — Opt-In Interface-Aware WAN Drop-Before-Stamp Local-Interest Filter (`LXMRouter.py`, `Handlers.py`, `LXMF/Utilities/lxmd.py`)
+**Commit:** `4a2fa1e`  
+**Locations:** `LXMRouter` (`register_local_interest`, `is_local_interest`, `_is_boundary_peer`, `note_delivery_announce_interest`, `message_get_request`, `propagation_resource_concluded`), `LXMFDeliveryAnnounceHandler.received_announce()`, `lxmd.py`
+
+#### Root Cause
+Edge LoRa gateways connected to public hubs (`rmap.world:4242` over a `MODE_BOUNDARY` `TCPClientInterface`) received tens of thousands of unrelated global propagation messages per day. Validating stamps and storing those messages wasted CPU, filled `tmpfs` vaults, and evicted local RF/LAN messages — while `from_static_only = yes` would break local `autopeer = yes` mesh discovery.
+
+#### Exact Change
+- Added opt-in `filter_wan_inbound_by_local_interest` (default `False` in `LXMRouter` and `lxmd`; enabled via `filter_wan_inbound_by_local_interest = yes` under `[propagation]`).
+- Wired persistent local-interest storage at `<configdir>/local_interest` (`0600` atomic write via temp file + `os.replace`, 30-day rolling TTL, cap `4,096`, written **only** on membership mutation — never on TTL-only refreshes).
+- Three local-interest sources:
+  1. Permanent: `self.prioritised_list` and `self.delivery_destinations`.
+  2. Authenticated fetching clients in `message_get_request()` via `RNS.Destination.hash(remote_identity, APP_NAME, "delivery")`.
+  3. Local/RF/LAN delivery announces in `LXMFDeliveryAnnounceHandler.received_announce()` → `note_delivery_announce_interest()`, which checks `RNS.Transport.hops_to(destination_hash) <= 2` **before** any shared-instance RPC and **fails closed** on `"None"`, RPC exception, unknown interface mode, or `MODE_BOUNDARY` (accepting `LocalInterface[...]`, `Shared Instance[...]`, and explicitly non-`MODE_BOUNDARY` interfaces).
+- Lazy `{if_name: mode}` cache populated from `RNS.Reticulum.get_instance().get_interface_stats()` (60s TTL + 5s miss cooldown, zero background polling threads); `_is_boundary_peer()` **fails open** on unknown interface mode so local peering is never accidentally dropped.
+- Pre-validation filter runs inside `try:` in `propagation_resource_concluded()` **only** when `filter_wan_inbound_by_local_interest` is enabled, `peering_key_valid` is true, and `_is_boundary_peer(remote_hash)` is true:
+  - Drops non-local messages **before** `validate_pn_stamps()`, records `(tid -> dest_hash)` in `filtered_nonlocal_ids`, and skips `validate_pn_stamps()` cleanly when 100% filtered while keeping `validating_pn_stamps_from` balanced in `finally:`.
+  - Computes `invalid_message_count = len(messages_to_validate) - len(validated_messages)` so filtered non-local messages **never** falsely throttle or tear down the WAN peer.
+  - Registering a new local destination pops matching entries from `filtered_nonlocal_ids` so future offers for that newly seen destination are accepted immediately.
+
+---
+
+### Patch 14 — Progressive Sync Backoff (720s Cap) & Throttle-Safe Inbound Liveness (`LXMPeer.py`, `LXMRouter.py`)
+**Commit:** `4a2fa1e`  
+**Locations:** `LXMPeer.SYNC_BACKOFF_STEPS`, `LXMPeer._next_backoff()`, `LXMPeer.sync()`, `LXMRouter._mark_peer_inbound_liveness()`, `offer_request()`, `propagation_resource_concluded()`
+
+#### Root Cause
+1. Stock `LXMPeer.sync()` incremented `self.sync_backoff += LXMPeer.SYNC_BACKOFF_STEP` (`720s` per failed attempt with no cap: 12m → 24m → 36m → 48m → multi-hour stalls after brief WAN outages).
+2. Receiving a valid inbound `/offer` or clean propagation sync from a peer proved bidirectional reachability, yet never cleared stale outbound `sync_backoff`.
+
+#### Exact Change
+- Added `SYNC_BACKOFF_STEPS = (30, 120, 360, 720)` and `_next_backoff()` on `LXMPeer`, applied at both backoff sites in `LXMPeer.sync()` (explicit 720s cap; zero new instance attributes or changes to `to_bytes()` / `from_bytes()`).
+- Added `_mark_peer_inbound_liveness(remote_hash)` called on accepted `/offer` and clean peer resource completion (`peering_key_valid and invalid_message_count == 0`, including when 100% filtered as non-local):
+  - Updates `peer.alive = True` and `peer.last_heard = time.time()`.
+  - Resets `peer.sync_backoff = 0` and `peer.next_sync_attempt = 0` **only** when `peer.sync_backoff > 0`, strictly preserving any active remote `ERROR_THROTTLED` backoff window (where `next_sync_attempt > now` and `sync_backoff == 0`).
+
+---
+
+## Automated Verification (`tests/test_scalability_patches.py`)
+
+Seven unit tests run directly against real `RNS 1.6.2` (`python3 -m unittest discover -s tests -v`):
+1. Physical block accounting (`entry[7]`) vs logical wire byte size (`entry[3]` / `get_size()`).
+2. Invalid-stamp LRU O(1) `/offer` skipping & sequential 10-consecutive-invalid abort.
+3. Single-pool 64-item chunked early abort excluding the unvalidated tail from `invalid_stamp_ids`.
+4. WAN `MODE_BOUNDARY` drop-before-stamp filter, zero false throttling, `filtered_nonlocal_ids` eviction on new local destination, and `local_interest` persistence reload.
+5. Source 3 delivery-announce `hops <= 2` pre-check before RPC and fail-closed behavior on `MODE_BOUNDARY` / `"None"` / RPC errors.
+6. Progressive backoff sequence (`30 → 120 → 360 → 720 → 720`) and throttle-safe `_mark_peer_inbound_liveness()`.
+7. `LXMPeer.to_bytes()` / `from_bytes()` schema compatibility and `local_interest_path` atomic `0600` write firing strictly on membership mutation.
 
 ---
 
 ## Upstream Suitability Notes
 
-- **Bugs #1–#9** (`1a5f238` and `2d380b3`) are pure defect fixes (deadlocks, crashes, memory leaks, access-control/accounting bugs) with minimal diff surface (`68 insertions, 20 deletions` across `LXMPeer.py` and `LXMRouter.py`) and are clean candidates for upstream PRs to `markqvist/LXMF`.
-- **Feature #10** (`3702d18`) is completely inert unless a node operator or `systemd` unit explicitly sends `SIGHUP` (`31 insertions, 1 deletion` in `lxmd.py`).
+- **Bugs #1–#9** (`1a5f238`, `2d380b3`) are pure defect fixes (deadlocks, crashes, memory leaks, access-control/accounting bugs) and are clean candidates for upstream PRs to `markqvist/LXMF`.
+- **Feature #10** (`3702d18`) is completely inert unless an operator or `systemd` unit sends `SIGHUP`.
+- **Scalability Patches #11–#14** (`4a2fa1e`) are 100% wire-compatible with upstream `LXMF 1.3.2`, keep `filter_wan_inbound_by_local_interest` disabled by default, and require zero `RNS` modifications.

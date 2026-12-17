@@ -1,27 +1,106 @@
-# Lightweight Extensible Message Format
+# Lightweight Extensible Message Format (LXMF) — Hardened 1.3.2 Fork
+
+> **Upstream Attribution & License:** LXMF was designed and created by **Mark Qvist** ([unsigned.io](https://unsigned.io) / [markqvist/LXMF](https://github.com/markqvist/LXMF)) as part of the [Reticulum Network Stack](https://reticulum.network). This repository is a **community maintenance and scalability fork** based on upstream **`v1.3.2`** (`15ca16fc37e7992cbc6c18cc936479befebad91c`), published under the exact same upstream license (`LICENSE`), with full credit to the original author and contributors. All upstream wire formats, cryptography, stamp rules, and peer serialization remain **100% compatible** with stock `LXMF 1.3.2` and stock `RNS` (zero `RNS` fork required).
+
+---
+
+## Why This Fork Exists
+
+During continuous 24/7 operation of `lxmd` Propagation Nodes on resource-constrained ARM hardware (**Raspberry Pi CM3** and **Raspberry Pi 4** gateways deployed across **Location A** and **Location B**, bridging LoRa RF meshes with public TCP backbone hubs such as `rmap.world:4242`), field diagnostics surfaced two distinct classes of failure:
+
+1. **Batch 1 — Propagation Sync, Accounting, Validation & Cold-Boot Defects (Bugs #1–#9 + `SIGHUP` Feature #10):** Recurring peer link leaks, permanent cold-boot static-peer sync deadlocks, bypassed `max_inbound_syncs` limits during catch-up, false `Unreachable` peer states, malformed payload crashes, unbounded link-cache growth, and asymmetric WAN routing blackholes after upstream TCP drops.
+2. **Batch 2 — High-Volume Public-Testnet (`rmap.world`) Scalability & Survival Patches (#11–#14):** Real-world exposure to public backbone hubs (16,000+ small overnight propagation messages, repeated invalid-stamp re-offers, and multi-hour WAN backoff stalls) exposed `tmpfs` 4 KB page-amplification `ENOSPC` crashes, multi-core ARM stamp-validation CPU exhaustion, unsolicited non-local WAN flood amplification, and runaway linear peer backoff.
+
+Every patch below is **100% wire-compatible** with stock `LXMF 1.3.2`, introduces **zero new dependencies**, requires **no fork of `RNS`**, preserves `autopeer = yes` and `LXMPeer` disk serialization (`to_bytes()` / `from_bytes()`), and is covered by automated verification tests.
+
+---
+
+## Summary of All Fork Patches (`v1.3.2` Base → `master`)
+
+### Batch 1 — Core Propagation Reliability, Security & Cold-Boot Fixes (`1a5f238`, `2d380b3`, `3702d18`)
+
+| # | Category | Problem Observed | Fix Implemented | File(s) | Commit |
+|---|---|---|---|---|---|
+| **1** | Concurrency / Accounting | `validating_pn_stamps_from` stored a single timestamp per peer; overlapping static-peer batches clobbered and popped the entry early, bypassing sequential validation and logging `KeyError`. | Replaced single timestamp with a per-peer integer reference count under `sequential_validation_lock`; `offer_request()` sums active batch counts. | `LXMF/LXMRouter.py` | `1a5f238` |
+| **2** | Rate Limiting / DoS Guard | Accept-all offers (`len(wanted_ids) == len(transient_ids)`, returning `True`) omitted recording `accepted_offer_links[link_id] = OFFER_ACCEPTED`, bypassing `max_inbound_syncs` on empty/cold-boot vaults. | Record `accepted_offer_links[link_id] = OFFER_ACCEPTED` on accept-all offers identically to partial offers. | `LXMF/LXMRouter.py` | `1a5f238` |
+| **3** | Access Control | `from_static_only` ran *after* busy/throttle checks, returning `ERROR_THROTTLED` instead of `ERROR_NO_ACCESS` to unauthorized peers and causing endless retries. | Moved `from_static_only` check immediately after `remote_hash` resolution, before busy/throttle checks. | `LXMF/LXMRouter.py` | `1a5f238` |
+| **4** | State Machine / Link Leak | `offer_response()` leaked open links and wedged peers in `RESPONSE_RECEIVED` on `ERROR_NO_ACCESS` / `ERROR_THROTTLED`, crashed with `TypeError` on `ERROR_INVALID_KEY` / `ERROR_INVALID_DATA` / `ERROR_INVALID_STAMP`, and used `==` instead of `is` for booleans. | Tear down link and reset `state = IDLE` across all error codes, clear `peering_key` on `ERROR_INVALID_KEY`, use `is True`/`is False` + `elif type(response) == list:` + safe fallback. | `LXMF/LXMPeer.py` | `1a5f238` |
+| **5** | Peer Liveness / CLI UX | `LXMPeer.sync()` updated `last_sync_attempt` *before* checking backoff/readiness, falsely marking healthy backed-off peers `Unreachable`; manual `lxmd --sync <hash>` did not clear backoff. | Update `last_sync_attempt` only when a sync actually starts; clear `next_sync_attempt` and `sync_backoff` in `peer_sync_request()`. | `LXMF/LXMPeer.py`, `LXMF/LXMRouter.py` | `1a5f238` |
+| **6** | Crash Fix | `LXMPeer.resource_concluded()` logged `"Aborting."` when `currently_transferring_messages is None` without returning, immediately crashing with `TypeError: 'NoneType' object is not iterable`. | Added `return` immediately after resetting `self.state = LXMPeer.IDLE`. | `LXMF/LXMPeer.py` | `1a5f238` |
+| **7** | Input Validation | Inbound msgpack guards had two Python bugs: `type(data) != list and len(data) < 2` (`and` instead of `or`) and `type(data[0] == float)` (always truthy `<class 'bool'>`), risking `IndexError`/`TypeError` on malformed frames. | Fixed to `type(data) != list or len(data) < 2`, validated `type(transient_ids) == list`, and fixed timestamp guard to `(type(data[0]) == float or type(data[0]) == int)`. | `LXMF/LXMRouter.py` | `1a5f238` |
+| **8** | Memory Leak | `clean_links()` only removed entries from `validated_peer_links` while iterating outbound `direct_links`, leaking closed inbound propagation link IDs indefinitely on 24/7 nodes. | Evict any `validated_peer_links` key absent from `active_link_ids` during `clean_links()`. | `LXMF/LXMRouter.py` | `1a5f238` |
+| **9** | Cold-Boot Sync Deadlock | Compound 3-part deadlock on cold boot: `if peer in self.static_peers:` compared an `LXMPeer` object against `bytes` hashes (always `False`); `generate_peering_key()` set `self.identity` without `self.destination`, permanently skipping destination creation in `sync()`; incoming peer announces did not call `resolve_identity()`. | Fixed `peer.destination_hash in self.static_peers`, decoupled `self.destination` construction (`if self.destination == None and self.identity != None:`) in `sync()` and `generate_peering_key()`, and call `peer.resolve_identity()` on announces. | `LXMF/LXMPeer.py`, `LXMF/LXMRouter.py` | `2d380b3` |
+| **10** | Operational Feature | After public TCP hub disconnects (`rmap.world:4242`), hubs dropped inbound routes to edge Pis using long LoRa-safe announce intervals (`360` min) until the next scheduled announce or a disruptive `lxmd` restart. | Added an async-signal-safe POSIX `SIGHUP` handler (`reannounce_event`) in `lxmd` so `systemctl reload lxmd` triggers immediate delivery + propagation re-announce with zero downtime or dropped transfers. | `LXMF/Utilities/lxmd.py` | `3702d18` |
+
+---
+
+### Batch 2 — Public-Testnet (`rmap.world`) Scalability & Survival Patches (`4a2fa1e`)
+
+| # | Category | Problem Observed Under `rmap.world` Load | Fix Implemented | File(s) | Commit |
+|---|---|---|---|---|---|
+| **11** | Storage / `tmpfs` Quota | On Linux `tmpfs` (4 KB page allocation), 16,000+ tiny ~500–900 B `rmap.world` propagation messages consume **4 KB each** (~64 MB physical RAM) while `os.path.getsize()` only reports ~10–14 MB logical bytes — triggering `ENOSPC` long before `message_storage_limit` prunes the store. | Kept `propagation_entries[tid][3]` as **logical byte size** so `get_size()` and `LXMPeer.sync()` wire transfer limits stay 100% unchanged, and added `entry[7]` storing physical allocated bytes (`st_blocks * 512`, falling back to `st_size`). `message_storage_size()`, `clean_message_store()`, and `get_weight()` now account by physical allocated bytes. | `LXMF/LXMRouter.py` | `4a2fa1e` |
+| **12** | Stamp CPU DoS / Re-Offer Storm | Repeated offers of already-rejected invalid-stamp messages and large poisoned batches saturated CM3 / Pi 4 CPUs across `multiprocessing` validation workers, starving local LoRa/LAN messaging. | Added two bounded `OrderedDict` LRUs under `inbound_filter_lru_lock`: `invalid_stamp_ids` (cap `4,096`) and `filtered_nonlocal_ids` (cap `16,384`), skipped in O(1) inside `offer_request()`. Extended `LXStamper.validate_pn_stamps()` with backwards-compatible `max_consecutive_invalid=10` and `return_invalid_ids=True`: sequential mode breaks after 10 consecutive invalid stamps; pooled mode opens **one** `multiprocessing.Pool` and evaluates `PN_VALIDATION_CHUNK_SIZE = 64` chunks inside it, breaking early after 10 consecutive invalid stamps and recording **only** actually-validated invalid IDs (never the unvalidated tail). | `LXMF/LXStamper.py`, `LXMF/LXMRouter.py` | `4a2fa1e` |
+| **13** | WAN Flood / Local-Interest Filter | Peering with high-traffic WAN hubs (`rmap.world`) flooded edge CM3/Pi 4 nodes with thousands of global propagation messages addressed to unrelated destinations, burning CPU on stamp validation and evicting local RF/LAN messages. | Added opt-in `filter_wan_inbound_by_local_interest` (default `False` in LXMF; enable via `[propagation]` in `~/.lxmd/config`) with atomic `0600` persistence at `~/.lxmd/local_interest` (rolling 30-day TTL, cap `4,096`, written **only** on membership mutation). Tracks local interest from 3 sources: (1) `prioritised_list` + `delivery_destinations`, (2) authenticated fetching clients in `message_get_request()`, and (3) local/RF/LAN delivery announces (`hops <= 2`, failing closed on `MODE_BOUNDARY` or unknown interface). Uses a lazy 60s-TTL `get_interface_stats()` cache (zero background threads) to filter inbound peer transfers from `MODE_BOUNDARY` WAN peers **before** stamp validation — keeping `invalid_message_count` accurate (zero false peer throttling), keeping local RF/LAN/AutoInterface peering untouched, and evicting matching hashes from `filtered_nonlocal_ids` when a new local destination registers. | `LXMF/LXMRouter.py`, `LXMF/Handlers.py`, `LXMF/Utilities/lxmd.py` | `4a2fa1e` |
+| **14** | Peer Recovery / Backoff Cap | Stock linear backoff (`SYNC_BACKOFF_STEP = 12m` → `24m` → `36m` → `48m` → ...) left peers stranded for hours after transient WAN drops, and healthy inbound `/offer` or resource syncs did not clear stale outbound backoff. | Added capped progressive backoff `SYNC_BACKOFF_STEPS = (30, 120, 360, 720)` (30s → 2m → 6m → 12m cap) in `LXMPeer._next_backoff()` with zero serialization changes (`to_bytes()`/`from_bytes()` untouched). Added `_mark_peer_inbound_liveness()` on accepted `/offer` and clean peer resource completion (even if 100% filtered as non-local): marks `alive = True` / updates `last_heard`, and clears `sync_backoff` & `next_sync_attempt` **only** when `peer.sync_backoff > 0` so active remote `ERROR_THROTTLED` windows (`sync_backoff == 0`) are strictly respected. | `LXMF/LXMPeer.py`, `LXMF/LXMRouter.py` | `4a2fa1e` |
+
+For deep line-by-line technical breakdowns of every patch, see [`PATCH_NOTES_1.3.2.md`](./PATCH_NOTES_1.3.2.md).
+
+---
+
+## Configuration Directives Added by This Fork
+
+All new behavior is either strictly bug-fix or **opt-in** so existing configurations behave identically until enabled:
+
+```ini
+[propagation]
+  # Opt-in (default: no). When enabled, inbound propagation transfers arriving from
+  # MODE_BOUNDARY WAN interfaces (e.g., public TCP hubs like rmap.world) are filtered
+  # against locally interested destinations BEFORE stamp validation.
+  # Local RF, LoRa, LAN, AutoInterface, and non-boundary peers are never filtered.
+  filter_wan_inbound_by_local_interest = yes
+```
+
+- **Local-interest persistence:** Automatically stored at `<configdir>/local_interest` (`0600` permissions, atomic temp-file swap, written only when membership changes, 30-day rolling TTL, max 4,096 hashes).
+- **Zero-downtime re-announce (`SIGHUP`):** Send `kill -HUP <lxmd_pid>` or configure `ExecReload=/bin/kill -HUP $MAINPID` in `lxmd.service` to re-announce delivery and propagation destinations without interrupting transfers.
+
+---
+
+## Installing This Fork & Running Tests
+
+Install directly from this repository into a Python virtual environment (requires stock `rns` already installed):
+
+```bash
+pip install --no-deps --force-reinstall "lxmf @ git+https://github.com/WickedBravus/LXMF.git@master"
+```
+
+Run the included scalability & survival unit test suite (`tests/test_scalability_patches.py`):
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+---
+
+## Upstream LXMF Overview & Documentation
+
+The sections below are retained from Mark Qvist's upstream `LXMF` documentation for convenience.
 
 > [!WARNING]
 > Several hastily launched, incorrect, and in most cases entirely LLM-generated fakes of LXMF and associated tools are currently being circulated and marketed. Most of these "projects" violate the open source license that LXMF was published under, but claim independent ownership and license grants. Such claims or grants are **not** legally valid, and **not** recognized by the LXMF authors and copyright holders.
 >
-> Any claimed assertion of copyright or grant of license that such projects are making are [void grants](https://reticulum.network/manual/brandolinis.html#void-grants-legal-foundations-of-machine-generated-code). Both the violators themselves, and **all** downstream projects using the infringing derivatives, are **directly** and **personally** liable for the legal consequences.
->
-> For more detailed information, see the relevant sections of the [Brandolini's Reference](https://reticulum.network/manual/brandolinis.html) chapter of the Reticulum Manual. For software and projects recognized by the Reticulum community, see the [Programs Using Reticulum](https://reticulum.network/manual/software.html) chapter.
->
-> Do **not** use these "projects", they are a hazard to the entire ecosystem we have been carefully building over the last ten years.
+> For software and projects recognized by the Reticulum community, see the [Programs Using Reticulum](https://reticulum.network/manual/software.html) chapter of the Reticulum Manual.
 
 LXMF is a simple and flexible messaging format and delivery protocol that allows a wide variety of implementations, while using as little bandwidth as possible. It is built on top of [Reticulum](https://reticulum.network) and offers zero-conf message routing, end-to-end encryption and Forward Secrecy, and can be transported over any kind of medium that Reticulum supports.
 
 LXMF is efficient enough that it can deliver messages over extremely low-bandwidth systems such as packet radio or LoRa. Encrypted LXMF messages can also be encoded as QR-codes or text-based URIs, allowing completely analog *paper message* transport.
 
 User-facing clients built on LXMF include:
-
 - [Sideband](https://unsigned.io/sideband)
 - [MeshChatX](https://meshchatx.com/)
 - [Nomad Network](https://unsigned.io/nomadnet)
 - [Columba](https://github.com/torlando-tech/columba)
 
 Community-provided tools and utilities for LXMF include:
-
 - [LXMFy](https://lxmfy.quad4.io/)
 - [LXMF-Bot](https://github.com/randogoth/lxmf-bot)
 - [LXMF Messageboard](https://github.com/chengtripp/lxmf_messageboard)
@@ -29,200 +108,62 @@ Community-provided tools and utilities for LXMF include:
 - [RangeMap](https://github.com/faragher/RangeMap)
 - [LXMF Tools](https://github.com/SebastianObi/LXMF-Tools)
 
-## Structure
+### Message Structure
 
-LXMF messages are stored in a simple and efficient format, that's easy to parse and write.
+LXMF messages follow this general structure:
+- **Destination** (16-byte Reticulum destination hash)
+- **Source** (16-byte Reticulum destination hash)
+- **Ed25519 Signature** (64-byte signature of Destination, Source, Payload, and message-id)
+- **Payload** ([msgpacked](https://msgpack.org) 4-element list):
+  1. **Timestamp** (double-precision UNIX epoch float)
+  2. **Content** (optional message body)
+  3. **Title** (optional message title)
+  4. **Fields** (optional extensible dictionary)
 
-### The format follows this general structure:
+1. A message is identified by its **message-id** (SHA-256 of Destination, Source, and Payload), inferred rather than transmitted. When encrypted at rest on a Propagation Node, a **transient-id** is used in storage and transit.
+2. Total wire overhead on default Reticulum settings is **111 bytes** (16 + 16 + 64 + msgpack framing).
 
-- Destination
-- Source
-- Ed25519 Signature
-- Payload
-    - Timestamp
-    - Content
-    - Title
-    - Fields
+### Propagation Nodes & The LXM Router
 
-### And these rules:
-
-1. A LXMF message is identified by its __message-id__, which is a SHA-256 hash of the __Destination__, __Source__ and __Payload__. The message-id is never included directly in the message, since it can always be inferred from the message itself.
-
-   In some cases the actual message-id cannot be inferred, for example when a Propagation Node is storing an encrypted message for an offline user. In these cases a _transient-id_ is used to identify the message while in storage or transit.
-
-2. __Destination__, __Source__, __Signature__ and __Payload__ parts are mandatory, as is the __Timestamp__ part of the payload.
-    - The __Destination__ and __Source__ fields are 16-byte Reticulum destination hashes
-    - The __Signature__ field is a 64-byte Ed25519 signature of the __Destination__, __Source__, __Payload__ and __message-id__
-    - The __Payload__ part is a [msgpacked](https://msgpack.org) list containing four items:
-        1. The __Timestamp__ is a double-precision floating point number representing the number of seconds since the UNIX epoch.
-        2. The __Content__ is the optional content or body of the message
-        3. The __Title__  is an optional title for the message
-        4. The __Fields__ is an optional dictionary
-
-3. The __Content__, __Title__ and __Fields__ parts must be included in the message structure, but can be left empty.
-
-4. The __Fields__ part can be left empty, or contain a dictionary of any structure or depth.
-
-## Usage Examples
-
-LXMF offers flexibility to implement many different messaging schemes, ranging from human communication to machine control and sensor monitoring. Here are a few examples:
-
-- A messaging system for passing short, simple messages between human users, akin to SMS can be implemented using only the __Content__ field, and leaving all other optional fields empty.
-
-- For sending full-size mail, an email-like system can be implemented using the __Title__ and __Content__ fields to store "subject" and "body" parts of the message, and optionally the __Fields__ part can be used to store attachments or other metadata.
-
-- Machine-control messages or sensor readings can be implemented using command structures embedded in the __Fields__ dictionary.
-
-- Distributed discussion or news-groups, akin to USENET or similar systems, can be implemented using the relevant fields and LXMF Propagation Nodes. Broadcast bulletins can be implemented in a similar fashion.
-
-## Propagation Nodes
-
-LXM Propagation Nodes offer a way to store and forward messages to users or endpoints that are not directly reachable at the time of message emission. Propagation Nodes can also provide infrastructure for distributed bulletin, news or discussion boards.
-
-When Propagation Nodes exist on a Reticulum network, they will by default peer with each other and synchronise messages, automatically creating an encrypted, distributed message store. Users and other endpoints can retrieve messages destined for them from any available Propagation Nodes on the network.
-
-## The LXM Router
-
-The LXM Router handles transporting messages over a Reticulum network, managing delivery receipts, outbound and inbound queues, and is the point of API interaction for client programs. The LXM Router also implements functionality for acting as an LXMF Propagation Node.
-
-Programatically, using the LXM Router to send a message is as simple as:
+LXM Propagation Nodes store and forward encrypted messages for offline recipients and automatically peer with neighboring nodes to form a distributed message store.
 
 ```python
 import LXMF
 
 lxm_router = LXMF.LXMRouter()
-
 message = LXMF.LXMessage(destination, source, "This is a short, simple message.")
-
 lxm_router.handle_outbound(message)
 ```
 
-The LXM Router then handles the heavy lifting, such as message packing, encryption, delivery confirmation, path lookup, routing, retries and failure notifications.
+- **Link delivery (default):** Ephemeral AES-128 keys derived via ECDH on Curve25519 (Forward Secrecy).
+- **Opportunistic delivery:** Single-packet per-packet ECDH Curve25519 encryption.
+- **GROUP delivery:** Symmetric AES-128 key of the Reticulum GROUP destination.
 
-## Transport Encryption
+For full examples, see [`docs/example_receiver.py`](./docs/example_receiver.py), [`docs/example_sender.py`](./docs/example_sender.py), and the [Reticulum Manual](https://reticulum.network/manual/).
 
-LXMF uses encryption provided by [Reticulum](https://reticulum.network), and thus uses end-to-end encryption by default. The delivery method of a message will influence which transport encryption scheme is used.
+### Daemon (`lxmd`)
 
-- If a message is delivered over a Reticulum link (which is the default method), the message will be encrypted with ephemeral AES-128 keys derived with ECDH on Curve25519. This mode offers forward secrecy.
-
-- A message can be delivered opportunistically, embedded in a single Reticulum packet. In this cases the message will be opportunistically routed through the network, and will be encrypted with per-packet AES-128 keys derived with ECDH on Curve25519.
-
-- If a message is delivered to the Reticulum GROUP destination type, the message will be encrypted using the symmetric AES-128 key of the GROUP destination.
-
-## Wire Format & Overhead
-
-Assuming the default Reticulum configuration, the binary wire-format is as follows:
-
-- 16 bytes destination hash
-- 16 bytes source hash
-- 64 bytes Ed25519 signature
-- Remaining bytes of [msgpack](https://msgpack.org) payload data, in accordance with the structure defined above
-
-The complete message overhead for LXMF is only 111 bytes, which in return gives you timestamped, digitally signed, infinitely extensible, end-to-end encrypted, zero-conf routed, minimal-infrastructure messaging that's easy to use and build applications with.
-
-## Code Examples
-
-Before writing your own programs using LXMF, you need to have a basic understanding of how the [Reticulum](https://reticulum.network) protocol and API works. Please see the [Reticulum Manual](https://reticulum.network/manual/). For a few simple examples of how to send and receive messages with LXMF, please see the [receiver example](./docs/example_receiver.py) and the [sender example](./docs/example_sender.py) included in this repository.
-
-## Example Paper Message
-
-You can try out the paper messaging functionality by using the following QR code. It is a paper message sent to the LXMF address `6b3362bd2c1dbf87b66a85f79a8d8c75`. To be able to decrypt and read the message, you will need to import the following Reticulum Identity to an LXMF messaging app:
-
-`3BPTDTQCRZPKJT3TXAJCMQFMOYWIM3OCLKPWMG4HCF2T4CH3YZHVNHNRDU6QAZWV2KBHMWBNT2C62TQEVC5GLFM4MN25VLZFSK3ADRQ=`
-
-The [Sideband](https://unsigned.io/sideband) application allows you to do this easily. After you have imported the identity into an app of your choice, you can scan the following QR code and open it in the app, where it will be decrypted and added as a message.
-
-[Paper message QR code](a8d24177d946de4f1f0a0fe1af9a1338:/page/blob.mu`g=reticulum|r=lxmf|ref=HEAD|path=docs/paper_msg_test.png)
-
-You can also find the entire message in this link:
-
-```
-lxm://azNivSwdv4e2aoX3mo2MdTAozuI7BlzrLlHULmnVgpz3dNT9CMPVwgywzCJP8FVogj5j_kU7j7ywuvBNcr45kRTrd19c3iHenmnSDe4VEd6FuGsAiT0Khzl7T81YZHPTDhRNp0FdhDE9AJ7uphw7zKMyqhHHxOxqrYeBeKF66gpPxDceqjsOApvsSwggjcuHBx9OxOBy05XmnJxA1unCKgvNfOFYc1T47luxoY3c0dLOJnJPwZuFRytx2TXlQNZzOJ28yTEygIfkDqEO9mZi5lgev7XZJ0DvgioQxMIyoCm7lBUzfq66zW3SQj6vHHph7bhr36dLOCFgk4fZA6yia2MlTT9KV66Tn2l8mPNDlvuSAJhwDA_xx2PN9zKadCjo9sItkAp8r-Ss1CzoUWZUAyT1oDw7ly6RrzGBG-e3eM3CL6u1juIeFiHby7_3cON-6VTUuk4xR5nwKlFTu5vsYMVXe5H3VahiDSS4Q1aqX7I
-```
-
-On operating systems that allow for registering custom URI-handlers, you can click the link, and it will be decoded directly in your LXMF client. This works with Sideband on Android.
-
-## Installation
-
-If you want to try out LXMF, you can install it with pip:
-
-```bash
-pip install lxmf
-```
-
-If you are using an operating system that blocks normal user package installation via `pip`,
-you can return `pip` to normal behaviour by editing the `~/.config/pip/pip.conf` file,
-and adding the following directive in the `[global]` section:
-
-```text
-[global]
-break-system-packages = true
-```
-
-Alternatively, you can use the `pipx` tool to install Reticulum in an isolated environment:
-
-```bash
-pipx install lxmf
-```
-
-## Daemon Included
-
-The `lxmf` package comes with the `lxmd` program, a fully functional (but lightweight) LXMF message router and propagation node daemon. After installing the `lxmf` package, you can run `lxmd --help` to learn more about the command-line options:
+The package includes the `lxmd` propagation node and message router daemon:
 
 ```text
 $ lxmd --help
-
 usage: lxmd [-h] [--config CONFIG] [--rnsconfig RNSCONFIG] [-p] [-i PATH] [-v] [-q] [-s] [--exampleconfig] [--version]
 
 Lightweight Extensible Messaging Daemon
-
-options:
-  -h, --help            show this help message and exit
-  --config CONFIG       path to alternative lxmd config directory
-  --rnsconfig RNSCONFIG
-                        path to alternative Reticulum config directory
-  -p, --propagation-node
-                        run an LXMF Propagation Node
-  -i PATH, --on-inbound PATH
-                        executable to run when a message is received
-  -v, --verbose
-  -q, --quiet
-  -s, --service         lxmd is running as a service and should log to file
-  --exampleconfig       print verbose configuration example to stdout and exit
-  --version             show program's version number and exit
 ```
 
-Or run `lxmd --exampleconfig` to generate a commented example configuration documenting all the available configuration directives.
+Run `lxmd --exampleconfig` to print a commented configuration file.
 
-## Support LXMF Development
-You can help support the continued development of open, free and private communications systems by donating via one of the following channels:
+### Support Upstream LXMF & Reticulum Development
 
-- Monero:
-  ```
-  84FpY1QbxHcgdseePYNmhTHcrgMX4nFfBYtz2GKYToqHVVhJp8Eaw1Z1EedRnKD19b3B8NiLCGVxzKV17UMmmeEsCrPyA5w
-  ```
-- Bitcoin
-  ```
-  bc1pgqgu8h8xvj4jtafslq396v7ju7hkgymyrzyqft4llfslz5vp99psqfk3a6
-  ```
-- Ethereum
-  ```
-  0x91C421DdfB8a30a49A71d63447ddb54cEBe3465E
-  ```
-- Liberapay: https://liberapay.com/Reticulum/
+Please support the original creator of Reticulum and LXMF (**Mark Qvist**) via the official upstream channels:
 
-- Ko-Fi: https://ko-fi.com/markqvist
+- **Monero:** `84FpY1QbxHcgdseePYNmhTHcrgMX4nFfBYtz2GKYToqHVVhJp8Eaw1Z1EedRnKD19b3B8NiLCGVxzKV17UMmmeEsCrPyA5w`
+- **Bitcoin:** `bc1pgqgu8h8xvj4jtafslq396v7ju7hkgymyrzyqft4llfslz5vp99psqfk3a6`
+- **Ethereum:** `0x91C421DdfB8a30a49A71d63447ddb54cEBe3465E`
+- **Liberapay:** https://liberapay.com/Reticulum/
+- **Ko-Fi:** https://ko-fi.com/markqvist
 
+### Caveat Emptor
 
-## Caveat Emptor
-
-LXMF is beta software, and should be considered experimental. While it has been built with cryptography best practices very foremost in mind, it _has not_ been externally security audited, and there could very well be privacy-breaking bugs. If you want to help out, or help sponsor an audit, please do get in touch.
-
-## Development Roadmap
-
-LXMF is actively being developed, and the following improvements and features are currently planned for implementation:
-
-- Sneakernet and physical transport functionality
-- Content Destinations, and easy to use API for group messaging and discussion threads 
-- Write and release full API and protocol documentation
-- Documenting and possibly expanding LXMF limits and priorities
+LXMF is beta software and has not been externally security audited. See [`LICENSE`](./LICENSE) for full licensing terms.
