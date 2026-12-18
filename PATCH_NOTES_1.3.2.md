@@ -1,7 +1,7 @@
 # LXMF 1.3.2 Fork Technical Audit & Patch Notes
 
 **Upstream Base:** `markqvist/LXMF` `v1.3.2` (`15ca16fc37e7992cbc6c18cc936479befebad91c`)  
-**Patched Fork:** `WickedBravus/LXMF` `master` (`4a2fa1e293b383744c2bc0ad8ec52ef940a0456b`)  
+**Patched Fork:** `WickedBravus/LXMF` `master` (`46b904c318a73059f1f7201d8be100c3771fea46`)  
 **Wire Compatibility:** 100% protocol-compatible with stock LXMF 1.3.2 and stock Reticulum (`RNS`); zero new dependencies; zero `RNS` fork.
 
 ---
@@ -11,7 +11,7 @@
 During 24/7 multi-node field operation of LXMF 1.3.2 Propagation Nodes on constrained ARM hardware (Raspberry Pi CM3 and Raspberry Pi 4 gateways deployed across Location A and Location B, peered statically and via `autopeer = yes` over LoRa and public TCP hubs such as `rmap.world:4242`), live `lxmd` logs, `lxmd --peers` snapshots, and source audits uncovered:
 
 - **Batch 1 (`1a5f238`, `2d380b3`, `3702d18`):** 9 core bugs in upstream LXMF 1.3.2 plus 1 operational `SIGHUP` re-announce handler.
-- **Batch 2 (`4a2fa1e`):** 4 scalability & public-testnet survival patches targeting `tmpfs` 4 KB page amplification, CM3/Pi 4 stamp-validation CPU exhaustion, unsolicited WAN propagation floods from public hubs (`rmap.world`), and runaway linear peer sync backoff.
+- **Batch 2 (`4a2fa1e`, `46b904c`):** 5 scalability & public-testnet survival patches targeting `tmpfs` 4 KB page amplification, CM3/Pi 4 stamp-validation CPU exhaustion, unsolicited WAN propagation floods from public hubs (`rmap.world`), and runaway linear peer sync backoff.
 
 | # | Batch | Category | Summary | File(s) | Commit |
 |---|---|---|---|---|---|
@@ -29,6 +29,7 @@ During 24/7 multi-node field operation of LXMF 1.3.2 Propagation Nodes on constr
 | **12** | 2 | Stamp CPU DoS / LRUs | Split bounded `OrderedDict` LRUs (`invalid_stamp_ids`, `filtered_nonlocal_ids`) + single-pool 64-chunk early-abort validation | `LXMF/LXStamper.py`, `LXMF/LXMRouter.py` | `4a2fa1e` |
 | **13** | 2 | WAN Local-Interest Filter | Opt-in interface-aware WAN drop-before-stamp filter + atomic `0600` `~/.lxmd/local_interest` persistence | `LXMF/LXMRouter.py`, `LXMF/Handlers.py`, `LXMF/Utilities/lxmd.py` | `4a2fa1e` |
 | **14** | 2 | Backoff & Liveness | Capped progressive sync backoff (`30 / 120 / 360 / 720s`) + throttle-safe inbound peer liveness refresh | `LXMF/LXMPeer.py`, `LXMF/LXMRouter.py` | `4a2fa1e` |
+| **15** | 2 | WAN Filter Hardening | Fail closed in `_is_boundary_peer()` when `if_name` or `mode` is unknown; explicitly exempt `LocalInterface[` / `Shared Instance[` | `LXMF/LXMRouter.py` | `46b904c` |
 
 ---
 
@@ -243,7 +244,7 @@ Edge LoRa gateways connected to public hubs (`rmap.world:4242` over a `MODE_BOUN
   1. Permanent: `self.prioritised_list` and `self.delivery_destinations`.
   2. Authenticated fetching clients in `message_get_request()` via `RNS.Destination.hash(remote_identity, APP_NAME, "delivery")`.
   3. Local/RF/LAN delivery announces in `LXMFDeliveryAnnounceHandler.received_announce()` → `note_delivery_announce_interest()`, which checks `RNS.Transport.hops_to(destination_hash) <= 2` **before** any shared-instance RPC and **fails closed** on `"None"`, RPC exception, unknown interface mode, or `MODE_BOUNDARY` (accepting `LocalInterface[...]`, `Shared Instance[...]`, and explicitly non-`MODE_BOUNDARY` interfaces).
-- Lazy `{if_name: mode}` cache populated from `RNS.Reticulum.get_instance().get_interface_stats()` (60s TTL + 5s miss cooldown, zero background polling threads); `_is_boundary_peer()` **fails open** on unknown interface mode so local peering is never accidentally dropped.
+- Lazy `{if_name: mode}` cache populated from `RNS.Reticulum.get_instance().get_interface_stats()` (60s TTL + 5s miss cooldown, zero background polling threads); `_is_boundary_peer()` initially failed open on unknown interface/path; hardened to **fail closed** in Patch 15 (`46b904c`) to prevent unpeered WAN nodes with no cached path from bypassing the filter.
 - Pre-validation filter runs inside `try:` in `propagation_resource_concluded()` **only** when `filter_wan_inbound_by_local_interest` is enabled, `peering_key_valid` is true, and `_is_boundary_peer(remote_hash)` is true:
   - Drops non-local messages **before** `validate_pn_stamps()`, records `(tid -> dest_hash)` in `filtered_nonlocal_ids`, and skips `validate_pn_stamps()` cleanly when 100% filtered while keeping `validating_pn_stamps_from` balanced in `finally:`.
   - Computes `invalid_message_count = len(messages_to_validate) - len(validated_messages)` so filtered non-local messages **never** falsely throttle or tear down the WAN peer.
@@ -265,6 +266,20 @@ Edge LoRa gateways connected to public hubs (`rmap.world:4242` over a `MODE_BOUN
   - Updates `peer.alive = True` and `peer.last_heard = time.time()`.
   - Resets `peer.sync_backoff = 0` and `peer.next_sync_attempt = 0` **only** when `peer.sync_backoff > 0`, strictly preserving any active remote `ERROR_THROTTLED` backoff window (where `next_sync_attempt > now` and `sync_backoff == 0`).
 
+
+---
+
+### Patch 15 — Fail-Closed `_is_boundary_peer()` for Unknown-Path Unpeered WAN Syncs (`LXMRouter.py`)
+
+**Commit:** `46b904c`  
+**Location:** `LXMRouter._is_boundary_peer()` (`LXMF/LXMRouter.py:773–782`)
+
+#### Root Cause
+When `filter_wan_inbound_by_local_interest = yes` and `from_static_only = no` were active on edge gateways bridged to public WAN hubs (`rmap.world:4242`, `rns.stoppedcold.com:4242` with `mode = boundary`), unpeered public WAN propagation nodes 2+ hops away initiated inbound syncs whose `lxmf.propagation` destination hash (`remote_hash`) had no cached path table entry in `rnsd`. Because `_is_boundary_peer()` returned `False` whenever `get_next_hop_if_name(remote_hash)` or `_get_interface_mode(if_name)` returned `None`, those inbound WAN dumps bypassed the local-interest filter completely — filling a 48 MB `tmpfs` vault to 99.82% (`10,493` unpeered messages) and burying static-peer sync queues under thousands of non-local messages.
+
+#### Exact Change
+- Changed `_is_boundary_peer()` to **fail closed** (`return True`) when `if_name is None` or `mode is None`, applying `is_local_interest(dest_hash)` unless the peer is confirmed to be on a local/non-boundary interface.
+- Added an explicit `LocalInterface[` / `Shared Instance[` exemption (`return False`), mirroring `note_delivery_announce_interest()` while keeping known local RF/LAN/AutoInterface peers (`mode != MODE_BOUNDARY`) unfiltered.
 ---
 
 ## Automated Verification (`tests/test_scalability_patches.py`)
@@ -284,4 +299,4 @@ Seven unit tests run directly against real `RNS 1.6.2` (`python3 -m unittest dis
 
 - **Bugs #1–#9** (`1a5f238`, `2d380b3`) are pure defect fixes (deadlocks, crashes, memory leaks, access-control/accounting bugs) and are clean candidates for upstream PRs to `markqvist/LXMF`.
 - **Feature #10** (`3702d18`) is completely inert unless an operator or `systemd` unit sends `SIGHUP`.
-- **Scalability Patches #11–#14** (`4a2fa1e`) are 100% wire-compatible with upstream `LXMF 1.3.2`, keep `filter_wan_inbound_by_local_interest` disabled by default, and require zero `RNS` modifications.
+- **Scalability Patches #11–#15** (`4a2fa1e`, `46b904c`) are 100% wire-compatible with upstream `LXMF 1.3.2`, keep `filter_wan_inbound_by_local_interest` disabled by default, and require zero `RNS` modifications.
