@@ -59,7 +59,8 @@ identity = None
 lxmd_config = None
 message_router = None
 lxmf_destination = None
-reannounce_event = threading.Event()
+# reannounce_event = threading.Event()
+reannounce_requested = False
 active_configuration = {}
 
 last_peer_announce = None
@@ -485,18 +486,25 @@ def program_setup(configdir = None, rnsconfigdir = None, run_pn = False, on_inbo
     threading.Thread(target=deferred_start_jobs, daemon=True).start()
 
     while True:
-        if reannounce_event.wait(timeout=1.0):
+        # if reannounce_event.wait(timeout=1.0):
+        time.sleep(1.0)
+        if reannounce_requested:
             _process_reannounce_if_requested()
 
 def _handle_sighup(signum, frame):
-    reannounce_event.set()
+    # reannounce_event.set()
+    global reannounce_requested
+    reannounce_requested = True
 
 def _process_reannounce_if_requested():
-    global last_peer_announce, last_node_announce
+    # global last_peer_announce, last_node_announce
+    global last_peer_announce, last_node_announce, reannounce_requested
     global message_router, lxmf_destination
-    if not reannounce_event.is_set():
+    # if not reannounce_event.is_set():
+    if not reannounce_requested:
         return False
-    reannounce_event.clear()
+    # reannounce_event.clear()
+    reannounce_requested = False
     try:
         if message_router != None and lxmf_destination != None:
             RNS.log("Received SIGHUP, re-announcing LXMF delivery destination", RNS.LOG_NOTICE)
