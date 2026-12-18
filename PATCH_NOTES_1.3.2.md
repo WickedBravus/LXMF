@@ -1,7 +1,7 @@
 # LXMF 1.3.2 Fork Technical Audit & Patch Notes
 
 **Upstream Base:** `markqvist/LXMF` `v1.3.2` (`15ca16fc37e7992cbc6c18cc936479befebad91c`)  
-**Patched Fork:** `WickedBravus/LXMF` `master` (`46b904c318a73059f1f7201d8be100c3771fea46`)  
+**Patched Fork:** `WickedBravus/LXMF` `master` (`458c506fff67edd236d5fc4189e555acd7f5828f`)  
 **Wire Compatibility:** 100% protocol-compatible with stock LXMF 1.3.2 and stock Reticulum (`RNS`); zero new dependencies; zero `RNS` fork.
 
 ---
@@ -11,7 +11,7 @@
 During 24/7 multi-node field operation of LXMF 1.3.2 Propagation Nodes on constrained ARM hardware (Raspberry Pi CM3 and Raspberry Pi 4 gateways deployed across Location A and Location B, peered statically and via `autopeer = yes` over LoRa and public TCP hubs such as `rmap.world:4242`), live `lxmd` logs, `lxmd --peers` snapshots, and source audits uncovered:
 
 - **Batch 1 (`1a5f238`, `2d380b3`, `3702d18`):** 9 core bugs in upstream LXMF 1.3.2 plus 1 operational `SIGHUP` re-announce handler.
-- **Batch 2 (`4a2fa1e`, `46b904c`):** 5 scalability & public-testnet survival patches targeting `tmpfs` 4 KB page amplification, CM3/Pi 4 stamp-validation CPU exhaustion, unsolicited WAN propagation floods from public hubs (`rmap.world`), and runaway linear peer sync backoff.
+- **Batch 2 (`4a2fa1e`, `46b904c`, `458c506`):** 6 scalability, WAN-hardening & signal-safety patches targeting `tmpfs` 4 KB page amplification, CM3/Pi 4 stamp-validation CPU exhaustion, unsolicited WAN propagation floods from public hubs (`rmap.world`), and runaway linear peer sync backoff.
 
 | # | Batch | Category | Summary | File(s) | Commit |
 |---|---|---|---|---|---|
@@ -30,6 +30,7 @@ During 24/7 multi-node field operation of LXMF 1.3.2 Propagation Nodes on constr
 | **13** | 2 | WAN Local-Interest Filter | Opt-in interface-aware WAN drop-before-stamp filter + atomic `0600` `~/.lxmd/local_interest` persistence | `LXMF/LXMRouter.py`, `LXMF/Handlers.py`, `LXMF/Utilities/lxmd.py` | `4a2fa1e` |
 | **14** | 2 | Backoff & Liveness | Capped progressive sync backoff (`30 / 120 / 360 / 720s`) + throttle-safe inbound peer liveness refresh | `LXMF/LXMPeer.py`, `LXMF/LXMRouter.py` | `4a2fa1e` |
 | **15** | 2 | WAN Filter Hardening | Fail closed in `_is_boundary_peer()` when `if_name` or `mode` is unknown; explicitly exempt `LocalInterface[` / `Shared Instance[` | `LXMF/LXMRouter.py` | `46b904c` |
+| **16** | 2 | Signal Safety (`SIGHUP`) | Replace `threading.Event` with lock-free boolean `reannounce_requested` in `_handle_sighup` / main loop | `LXMF/Utilities/lxmd.py` | `458c506` |
 
 ---
 
@@ -191,7 +192,7 @@ Reproduced on a cold-booted Pi 4 gateway in Location A peered statically to a CM
 Public TCP backbone hubs (`rmap.world:4242`) periodically drop/reset client TCP sockets. With LoRa-friendly `announce_interval = 360` (6 hours), after `rnsd` reconnects, the hub no longer holds an inbound route to the edge Pi until the next announce. Restarting `lxmd.service` aborts active transfers and drops in-memory peer stats; `SIGHUP` enables `systemctl reload lxmd` to re-announce delivery + propagation destinations safely on the main loop thread with **zero downtime**.
 
 #### Exact Change
-Registered an async-signal-safe `signal.SIGHUP` handler that only calls `reannounce_event.set()`. The main loop waits on `reannounce_event.wait(timeout=1.0)` and executes `message_router.announce(...)` and `message_router.announce_propagation_node()` on the main thread, updating scheduled announce timestamps.
+Registered a `signal.SIGHUP` handler that originally called `reannounce_event.set()` and was hardened in Patch 16 (`458c506`) to set a lock-free boolean (`reannounce_requested = True`) polled in the main loop before executing `message_router.announce(...)` and `message_router.announce_propagation_node()` on the main thread.
 
 ---
 
@@ -280,6 +281,21 @@ When `filter_wan_inbound_by_local_interest = yes` and `from_static_only = no` we
 #### Exact Change
 - Changed `_is_boundary_peer()` to **fail closed** (`return True`) when `if_name is None` or `mode is None`, applying `is_local_interest(dest_hash)` unless the peer is confirmed to be on a local/non-boundary interface.
 - Added an explicit `LocalInterface[` / `Shared Instance[` exemption (`return False`), mirroring `note_delivery_announce_interest()` while keeping known local RF/LAN/AutoInterface peers (`mode != MODE_BOUNDARY`) unfiltered.
+
+---
+
+### Patch 16 — Lock-Free `SIGHUP` Re-Announce Flag (`LXMF/Utilities/lxmd.py`)
+
+**Commit:** `458c506`  
+**Locations:** `LXMF/Utilities/lxmd.py` (`reannounce_requested`, main loop, `_handle_sighup`, `_process_reannounce_if_requested`)
+
+#### Root Cause
+Patch 10 (`3702d18`) signaled `SIGHUP` re-announces by calling `reannounce_event.set()` inside `_handle_sighup()`. Because Python's `threading.Event` acquires a non-reentrant `threading.Condition`/`Lock` on the main thread, a `SIGHUP` arriving during the window when the main loop already held that lock (`wait()`, `is_set()`, or `clear()`) could theoretically self-deadlock `lxmd`.
+
+#### Exact Change
+- Replaced `reannounce_event = threading.Event()` with a plain lock-free module boolean `reannounce_requested = False` (commenting out the previous `reannounce_event` lines in place for reference).
+- Updated `_handle_sighup()` to set `reannounce_requested = True` with zero lock acquisitions.
+- Updated the main loop to poll `time.sleep(1.0)` + `if reannounce_requested:` and clear `reannounce_requested = False` inside `_process_reannounce_if_requested()` before invoking `announce()` / `announce_propagation_node()`.
 ---
 
 ## Automated Verification (`tests/test_scalability_patches.py`)
@@ -299,4 +315,4 @@ Seven unit tests run directly against real `RNS 1.6.2` (`python3 -m unittest dis
 
 - **Bugs #1–#9** (`1a5f238`, `2d380b3`) are pure defect fixes (deadlocks, crashes, memory leaks, access-control/accounting bugs) and are clean candidates for upstream PRs to `markqvist/LXMF`.
 - **Feature #10** (`3702d18`) is completely inert unless an operator or `systemd` unit sends `SIGHUP`.
-- **Scalability Patches #11–#15** (`4a2fa1e`, `46b904c`) are 100% wire-compatible with upstream `LXMF 1.3.2`, keep `filter_wan_inbound_by_local_interest` disabled by default, and require zero `RNS` modifications.
+- **Scalability & Hardening Patches #11–#16** (`4a2fa1e`, `46b904c`, `458c506`) are 100% wire-compatible with upstream `LXMF 1.3.2`, keep `filter_wan_inbound_by_local_interest` disabled by default, and require zero `RNS` modifications.
