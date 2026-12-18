@@ -773,10 +773,12 @@ class LXMRouter:
     def _is_boundary_peer(self, peer_destination_hash):
         if_name = self._get_next_hop_if_name_safe(peer_destination_hash)
         if if_name is None:
+            return True
+        if if_name.startswith("LocalInterface[") or if_name.startswith("Shared Instance["):
             return False
         mode = self._get_interface_mode(if_name)
         if mode is None:
-            return False
+            return True
         return mode == RNS.Interfaces.Interface.Interface.MODE_BOUNDARY
 
     def note_delivery_announce_interest(self, destination_hash):
