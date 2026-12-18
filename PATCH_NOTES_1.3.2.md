@@ -1,7 +1,7 @@
 # LXMF 1.3.2 Fork Technical Audit & Patch Notes
 
 **Upstream Base:** `markqvist/LXMF` `v1.3.2` (`15ca16fc37e7992cbc6c18cc936479befebad91c`)  
-**Patched Fork:** `WickedBravus/LXMF` `master` (`458c506fff67edd236d5fc4189e555acd7f5828f`)  
+**Patched Fork:** `WickedBravus/LXMF` `master` (`eb1e882314521d1fa41dc9f41f7d251328df6983`)  
 **Wire Compatibility:** 100% protocol-compatible with stock LXMF 1.3.2 and stock Reticulum (`RNS`); zero new dependencies; zero `RNS` fork.
 
 ---
@@ -11,7 +11,7 @@
 During 24/7 multi-node field operation of LXMF 1.3.2 Propagation Nodes on constrained ARM hardware (Raspberry Pi CM3 and Raspberry Pi 4 gateways deployed across Location A and Location B, peered statically and via `autopeer = yes` over LoRa and public TCP hubs such as `rmap.world:4242`), live `lxmd` logs, `lxmd --peers` snapshots, and source audits uncovered:
 
 - **Batch 1 (`1a5f238`, `2d380b3`, `3702d18`):** 9 core bugs in upstream LXMF 1.3.2 plus 1 operational `SIGHUP` re-announce handler.
-- **Batch 2 (`4a2fa1e`, `46b904c`, `458c506`):** 6 scalability, WAN-hardening & signal-safety patches targeting `tmpfs` 4 KB page amplification, CM3/Pi 4 stamp-validation CPU exhaustion, unsolicited WAN propagation floods from public hubs (`rmap.world`), and runaway linear peer sync backoff.
+- **Batch 2 (`4a2fa1e`, `46b904c`, `458c506`, `eb1e882`):** 8 scalability, WAN-hardening, signal-safety & static-peer reliability patches targeting `tmpfs` 4 KB page amplification, CM3/Pi 4 stamp-validation CPU exhaustion, unsolicited WAN propagation floods from public hubs (`rmap.world`), and runaway linear peer sync backoff.
 
 | # | Batch | Category | Summary | File(s) | Commit |
 |---|---|---|---|---|---|
@@ -31,6 +31,8 @@ During 24/7 multi-node field operation of LXMF 1.3.2 Propagation Nodes on constr
 | **14** | 2 | Backoff & Liveness | Capped progressive sync backoff (`30 / 120 / 360 / 720s`) + throttle-safe inbound peer liveness refresh | `LXMF/LXMPeer.py`, `LXMF/LXMRouter.py` | `4a2fa1e` |
 | **15** | 2 | WAN Filter Hardening | Fail closed in `_is_boundary_peer()` when `if_name` or `mode` is unknown; explicitly exempt `LocalInterface[` / `Shared Instance[` | `LXMF/LXMRouter.py` | `46b904c` |
 | **16** | 2 | Signal Safety (`SIGHUP`) | Replace `threading.Event` with lock-free boolean `reannounce_requested` in `_handle_sighup` / main loop | `LXMF/Utilities/lxmd.py` | `458c506` |
+| **17** | 2 | Static Peer WAN Sync | Exempt pinned `static_peers` from `filter_wan_inbound_by_local_interest` and `filtered_nonlocal_ids` `/offer` skip | `LXMF/LXMRouter.py` | `eb1e882` |
+| **18** | 2 | Static Peer Cold-Boot | Never skip `static_peers` on `MAX_UNREACHABLE`/`last_heard == 0` in `sync_peers()`; retry `request_path()` with backoff when stamp costs are unknown | `LXMF/LXMRouter.py`, `LXMF/LXMPeer.py` | `eb1e882` |
 
 ---
 
@@ -296,11 +298,44 @@ Patch 10 (`3702d18`) signaled `SIGHUP` re-announces by calling `reannounce_event
 - Replaced `reannounce_event = threading.Event()` with a plain lock-free module boolean `reannounce_requested = False` (commenting out the previous `reannounce_event` lines in place for reference).
 - Updated `_handle_sighup()` to set `reannounce_requested = True` with zero lock acquisitions.
 - Updated the main loop to poll `time.sleep(1.0)` + `if reannounce_requested:` and clear `reannounce_requested = False` inside `_process_reannounce_if_requested()` before invoking `announce()` / `announce_propagation_node()`.
+
+---
+
+### Patch 17 — Exempt Pinned `static_peers` from WAN `local_interest` Filter (`LXMRouter.py`)
+
+**Commit:** `eb1e882`  
+**Locations:** `LXMRouter.offer_request()` and `LXMRouter.propagation_resource_concluded()` (`LXMF/LXMRouter.py`)
+
+#### Root Cause
+When `filter_wan_inbound_by_local_interest = yes` was active across WAN hubs configured with `mode = boundary`, inbound transfers from explicitly configured `static_peers` had `_is_boundary_peer(remote_hash) == True` (both over known `MODE_BOUNDARY` links and under Patch 15's fail-closed unknown-path check). Any offline message addressed to a destination not yet present in the receiving gateway's local `~/.lxmd/local_interest` cache was silently dropped before stamp validation on the receiver, while the sending static peer saw `RNS.Resource.COMPLETE`, marked the message `handled`, and never re-offered it. In addition, if an unpeered public WAN node offered a message first and populated `filtered_nonlocal_ids`, a subsequent `/offer` of the same message from a pinned `static_peer` was skipped in `offer_request()`.
+
+#### Exact Change
+- Added `and remote_hash not in self.static_peers` to the pre-validation WAN filter guard in `propagation_resource_concluded()`.
+- Added `remote_hash not in self.static_peers and` to the `filtered_nonlocal_ids` skip inside `offer_request()`.
+- Random/autopeered/unpeered public WAN nodes remain strictly filtered by `local_interest` (including Patch 15 fail-closed protection), and peering-key + PoW propagation stamp validation (`validate_pn_stamps()` / `invalid_stamp_ids`) continues to apply identically to all peers.
+
+---
+
+### Patch 18 — Cold-Boot `static_peers` Sync Deadlock Fix (`LXMRouter.py`, `LXMPeer.py`)
+
+**Commit:** `eb1e882`  
+**Locations:** `LXMRouter.sync_peers()` (`LXMF/LXMRouter.py`), `LXMPeer.sync()` (`LXMF/LXMPeer.py`)
+
+#### Root Cause
+When `lxmd` started with `static_peers` whose identities were not yet cached in `rnsd`, `enable_propagation()` instantiated `LXMPeer` with `last_heard = 0`, `propagation_stamp_cost = None`, and `peering_cost = None`, and issued `self.request_path(static_peer)` only once. If WAN TCP hubs had not yet established or missed that single boot-time path request:
+1. `LXMRouter.sync_peers()` evaluated `if time.time() > peer.last_heard + LXMPeer.MAX_UNREACHABLE:` before the `else:` sync branch. Because `0 + 14 days` is always in the past, `static_peers` with `last_heard == 0` (or unreachable > 14 days) skipped the `else:` branch completely and were never scheduled for sync.
+2. Even when `LXMPeer.sync()` was invoked directly, `self.router.request_path(self.destination_hash)` was only reached after `stamp_costs_known` passed — which remained `False` until a Path Response or live announce populated the peer's stamp/peering costs. Running a manual `rnpath` broke the deadlock immediately via `LXMFPropagationAnnounceHandler`'s `static_peer.last_heard == 0` path-response branch.
+
+#### Exact Change
+- Updated `LXMRouter.sync_peers()` so the `MAX_UNREACHABLE` culling check applies only to `peer_id not in self.static_peers`, ensuring pinned static peers always remain eligible for sync recovery.
+- Added `needs_initial_discovery` for cold-boot static peers (`peer_id in self.static_peers and peer.last_heard == 0` with missing stamp/peering costs) so they enter `unresponsive_peers` when backoff expires even when `unhandled_messages` is empty.
+- Inside `LXMPeer.sync()`'s `elif not stamp_costs_known:` branch, for `self.destination_hash in self.router.static_peers`, call `self.router.request_path(self.destination_hash)` (inheriting `LXMRouter`'s slow-interface debounce) and advance capped progressive backoff (`self.sync_backoff = self._next_backoff()`, `30 → 120 → 360 → 720s`) without mutating `self.last_sync_attempt` (preserving Bug 5a) or blocking the jobloop. Once a Path Response or announce arrives, `LXMRouter.peer()` populates costs/identity and resets backoff to `0`.
+
 ---
 
 ## Automated Verification (`tests/test_scalability_patches.py`)
 
-Seven unit tests run directly against real `RNS 1.6.2` (`python3 -m unittest discover -s tests -v`):
+Nine unit tests run directly against real `RNS 1.6.2` (`python3 -m unittest discover -s tests -v`):
 1. Physical block accounting (`entry[7]`) vs logical wire byte size (`entry[3]` / `get_size()`).
 2. Invalid-stamp LRU O(1) `/offer` skipping & sequential 10-consecutive-invalid abort.
 3. Single-pool 64-item chunked early abort excluding the unvalidated tail from `invalid_stamp_ids`.
@@ -308,6 +343,8 @@ Seven unit tests run directly against real `RNS 1.6.2` (`python3 -m unittest dis
 5. Source 3 delivery-announce `hops <= 2` pre-check before RPC and fail-closed behavior on `MODE_BOUNDARY` / `"None"` / RPC errors.
 6. Progressive backoff sequence (`30 → 120 → 360 → 720 → 720`) and throttle-safe `_mark_peer_inbound_liveness()`.
 7. `LXMPeer.to_bytes()` / `from_bytes()` schema compatibility and `local_interest_path` atomic `0600` write firing strictly on membership mutation.
+8. Patch 17: pinned `static_peers` exempted from WAN `local_interest` drop and `filtered_nonlocal_ids` `/offer` skip while non-static WAN peers remain filtered.
+9. Patch 18: cold-boot `static_peers` (`last_heard == 0`) and >`MAX_UNREACHABLE` static peers never skipped by `sync_peers()`, periodic `request_path()` retry with progressive backoff (`30s → 120s`), non-static stale peer culling preserved, and clean reset after `router.peer()`.
 
 ---
 
@@ -315,4 +352,4 @@ Seven unit tests run directly against real `RNS 1.6.2` (`python3 -m unittest dis
 
 - **Bugs #1–#9** (`1a5f238`, `2d380b3`) are pure defect fixes (deadlocks, crashes, memory leaks, access-control/accounting bugs) and are clean candidates for upstream PRs to `markqvist/LXMF`.
 - **Feature #10** (`3702d18`) is completely inert unless an operator or `systemd` unit sends `SIGHUP`.
-- **Scalability & Hardening Patches #11–#16** (`4a2fa1e`, `46b904c`, `458c506`) are 100% wire-compatible with upstream `LXMF 1.3.2`, keep `filter_wan_inbound_by_local_interest` disabled by default, and require zero `RNS` modifications.
+- **Scalability & Hardening Patches #11–#18** (`4a2fa1e`, `46b904c`, `458c506`, `eb1e882`) are 100% wire-compatible with upstream `LXMF 1.3.2`, keep `filter_wan_inbound_by_local_interest` disabled by default, and require zero `RNS` modifications.
