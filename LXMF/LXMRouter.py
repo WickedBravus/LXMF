@@ -2725,11 +2725,20 @@ class LXMRouter:
         peers = self.peers.copy()
         for peer_id in peers:
             peer = peers[peer_id]
-            if time.time() > peer.last_heard + LXMPeer.MAX_UNREACHABLE:
-                if not peer_id in self.static_peers: culled_peers.append(peer_id)
+            if peer_id not in self.static_peers and time.time() > peer.last_heard + LXMPeer.MAX_UNREACHABLE:
+                culled_peers.append(peer_id)
             
             else:
-                if peer.state == LXMPeer.IDLE and len(peer.unhandled_messages) > 0:
+                needs_initial_discovery = (
+                    peer_id in self.static_peers
+                    and peer.last_heard == 0
+                    and (
+                        peer.propagation_stamp_cost is None
+                        or peer.propagation_stamp_cost_flexibility is None
+                        or peer.peering_cost is None
+                    )
+                )
+                if peer.state == LXMPeer.IDLE and (len(peer.unhandled_messages) > 0 or needs_initial_discovery):
                     if peer.alive: waiting_peers.append(peer)
                     else:
                         if hasattr(peer, "next_sync_attempt") and time.time() > peer.next_sync_attempt: unresponsive_peers.append(peer)
@@ -2911,7 +2920,7 @@ class LXMRouter:
                             if transient_id in self.invalid_stamp_ids:
                                 self.invalid_stamp_ids.move_to_end(transient_id)
                                 continue
-                            if transient_id in self.filtered_nonlocal_ids:
+                            if remote_hash not in self.static_peers and transient_id in self.filtered_nonlocal_ids:
                                 self.filtered_nonlocal_ids.move_to_end(transient_id)
                                 continue
                             wanted_ids.append(transient_id)
@@ -3006,7 +3015,7 @@ class LXMRouter:
                         messages_to_validate = messages
                         filtered_nonlocal_count = 0
                         try:
-                            if self.filter_wan_inbound_by_local_interest and peering_key_valid and remote_hash != None and self._is_boundary_peer(remote_hash):
+                            if self.filter_wan_inbound_by_local_interest and peering_key_valid and remote_hash != None and remote_hash not in self.static_peers and self._is_boundary_peer(remote_hash):
                                 messages_to_validate = []
                                 for raw in messages:
                                     if isinstance(raw, (bytes, bytearray)) and len(raw) > LXMessage.LXMF_OVERHEAD + LXStamper.STAMP_SIZE:

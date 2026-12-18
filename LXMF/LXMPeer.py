@@ -288,6 +288,10 @@ class LXMPeer:
                     if self.last_sync_attempt > self.last_heard: self.alive = False
                 elif not stamp_costs_known:
                     postpone_reason = " since its required stamp costs are not yet known"
+                    if self.destination_hash in self.router.static_peers:
+                        self.router.request_path(self.destination_hash)
+                        self.sync_backoff = self._next_backoff()
+                        self.next_sync_attempt = time.time() + self.sync_backoff
                 elif not peering_key_ready:
                     postpone_reason = " since a peering key has not been generated yet"
                     def job(): self.generate_peering_key()

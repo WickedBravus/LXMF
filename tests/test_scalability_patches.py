@@ -513,5 +513,164 @@ class TestScalabilityPatches(unittest.TestCase):
             r.register_local_interest(d2)
             self.assertEqual(len(save_calls), 2)
 
+
+    # ------------------------------------------------------------------
+    # 5. Patch 17: Static peers exempt from WAN local_interest filter
+    #    (both inbound resource ingestion and filtered_nonlocal_ids /offer skip)
+    # ------------------------------------------------------------------
+    def test_static_peer_exempt_from_wan_local_interest_filter_and_nonlocal_lru(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            router = _make_stub_router(tmp, filter_wan=True)
+
+            static_peer_id = RNS.Identity(create_keys=True)
+            static_peer_hash = RNS.Destination.hash(static_peer_id, LXMF.APP_NAME, "propagation")
+            router.static_peers.append(static_peer_hash)
+            static_peer = LXMPeer(router, static_peer_hash)
+            router.peers[static_peer_hash] = static_peer
+
+            random_wan_id = RNS.Identity(create_keys=True)
+            random_wan_hash = RNS.Destination.hash(random_wan_id, LXMF.APP_NAME, "propagation")
+
+            # Recipient NOT in local_interest
+            remote_dest = os.urandom(LXMessage.DESTINATION_LENGTH)
+            raw_msg, lxm_data, tid, stamp = _make_raw_pn_message(remote_dest, body_len=240)
+
+            def fake_validate(messages, min_cost, max_consecutive_invalid=None, return_invalid_ids=False):
+                valid = []
+                for m in messages:
+                    lxm_part = m[:-LXStamper.STAMP_SIZE]
+                    st_part = m[-LXStamper.STAMP_SIZE:]
+                    valid.append([RNS.Identity.full_hash(lxm_part), lxm_part, 20.0, st_part])
+                return (valid, []) if return_invalid_ids else valid
+
+            # Both peers arrive over MODE_BOUNDARY (or fail-closed unknown path)
+            with mock.patch.object(router, "_is_boundary_peer", return_value=True),                  mock.patch.object(LXStamper, "validate_pn_stamps", side_effect=fake_validate),                  mock.patch.object(LXStamper, "validate_peering_key", return_value=True):
+
+                # 1. Random WAN peer sends non-local message first -> MUST be filtered & cached in filtered_nonlocal_ids
+                wan_link = _FakeLink(b"wan_link_1", random_wan_id)
+                router.validated_peer_links[wan_link.link_id] = True
+                router.accepted_offer_links[wan_link.link_id] = router.OFFER_TRANSFERRING
+                router.propagation_resource_concluded(_FakeResource([time.time(), [raw_msg]], wan_link))
+
+                self.assertNotIn(tid, router.propagation_entries)
+                self.assertIn(tid, router.filtered_nonlocal_ids)
+
+                # Random WAN peer re-offering the same message -> still skipped via filtered_nonlocal_ids
+                wan_offer_resp = router.offer_request(
+                    LXMPeer.OFFER_REQUEST_PATH,
+                    [b"key", [tid]],
+                    request_id=b"req_wan",
+                    link_id=b"wan_link_2",
+                    remote_identity=random_wan_id,
+                    requested_at=time.time(),
+                )
+                self.assertIs(wan_offer_resp, False)
+
+                # 2. Pinned static_peer offers the SAME message -> MUST be accepted despite filtered_nonlocal_ids!
+                static_offer_resp = router.offer_request(
+                    LXMPeer.OFFER_REQUEST_PATH,
+                    [b"key", [tid]],
+                    request_id=b"req_static",
+                    link_id=b"static_link_1",
+                    remote_identity=static_peer_id,
+                    requested_at=time.time(),
+                )
+                self.assertIs(static_offer_resp, True)
+
+                # 3. Pinned static_peer delivers the message over MODE_BOUNDARY -> MUST be stored, NOT filtered!
+                static_link = _FakeLink(b"static_link_1", static_peer_id)
+                router.validated_peer_links[static_link.link_id] = True
+                router.accepted_offer_links[static_link.link_id] = router.OFFER_TRANSFERRING
+                router.propagation_resource_concluded(_FakeResource([time.time(), [raw_msg]], static_link))
+
+                self.assertIn(tid, router.propagation_entries)
+                self.assertEqual(static_peer.incoming, 1)
+
+    # ------------------------------------------------------------------
+    # 6. Patch 18: Cold-boot static_peers deadlock fix
+    #    - sync_peers() never skips static_peers when last_heard == 0 (or > MAX_UNREACHABLE)
+    #    - LXMPeer.sync() retries request_path() with progressive backoff when stamp costs unknown
+    #    - Non-static peers > MAX_UNREACHABLE are still culled as before
+    # ------------------------------------------------------------------
+    def test_cold_boot_static_peer_deadlock_recovery_and_backoff(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            router = _make_stub_router(tmp)
+            router.max_peering_cost = 24.0
+            router.request_path = mock.MagicMock(return_value=True)
+
+            static_id = RNS.Identity(create_keys=True)
+            static_hash = RNS.Destination.hash(static_id, LXMF.APP_NAME, "propagation")
+            router.static_peers.append(static_hash)
+            static_peer = LXMPeer(router, static_hash)
+            self.assertEqual(static_peer.last_heard, 0)
+            self.assertIsNone(static_peer.propagation_stamp_cost)
+            self.assertIsNone(static_peer.peering_cost)
+            router.peers[static_hash] = static_peer
+
+            # Stale discovered (non-static) peer older than MAX_UNREACHABLE must still be culled
+            stale_id = RNS.Identity(create_keys=True)
+            stale_hash = RNS.Destination.hash(stale_id, LXMF.APP_NAME, "propagation")
+            stale_peer = LXMPeer(router, stale_hash)
+            stale_peer.last_heard = time.time() - (LXMPeer.MAX_UNREACHABLE + 60)
+            router.peers[stale_hash] = stale_peer
+
+            # 1. Cold-boot static peer with 0 messages and last_heard == 0 -> sync_peers() MUST select it,
+            #    trigger request_path(), apply progressive backoff (30s), and NOT touch last_sync_attempt.
+            t0 = time.time()
+            router.sync_peers()
+
+            self.assertNotIn(stale_hash, router.peers)
+            self.assertIn(static_hash, router.peers)
+            router.request_path.assert_called_once_with(static_hash)
+            self.assertEqual(static_peer.sync_backoff, 30)
+            self.assertGreaterEqual(static_peer.next_sync_attempt, t0 + 29)
+            self.assertEqual(static_peer.last_sync_attempt, 0)
+
+            # 2. Immediate second sync_peers() tick while in backoff -> MUST NOT spam request_path()
+            router.sync_peers()
+            self.assertEqual(router.request_path.call_count, 1)
+
+            # 3. After backoff expires (still unresolved) -> retries request_path() and advances backoff to 120s
+            static_peer.next_sync_attempt = time.time() - 1
+            router.sync_peers()
+            self.assertEqual(router.request_path.call_count, 2)
+            self.assertEqual(static_peer.sync_backoff, 120)
+
+            # 4. Once Path Response / announce populates peering config via router.peer(),
+            #    last_heard > 0, alive = True, backoff resets to 0, and 0 unhandled msgs triggers no further requests.
+            with mock.patch.object(RNS.Identity, "recall", return_value=static_id):
+                router.peer(
+                    destination_hash=static_hash,
+                    timestamp=int(time.time()),
+                    propagation_transfer_limit=128,
+                    propagation_sync_limit=512,
+                    propagation_stamp_cost=22.5,
+                    propagation_stamp_cost_flexibility=3.0,
+                    peering_cost=23.2,
+                    metadata={},
+                )
+            self.assertTrue(static_peer.alive)
+            self.assertGreater(static_peer.last_heard, 0)
+            self.assertEqual(static_peer.sync_backoff, 0)
+            self.assertEqual(static_peer.next_sync_attempt, 0)
+
+            router.sync_peers()
+            self.assertEqual(router.request_path.call_count, 2)
+
+            # 5. Established static peer whose last_heard is > MAX_UNREACHABLE ago with an unhandled message
+            #    MUST NOT be culled or skipped by sync_peers().
+            static_peer.last_heard = time.time() - (LXMPeer.MAX_UNREACHABLE + 600)
+            static_peer.alive = False
+            static_peer.next_sync_attempt = 0
+            dest = os.urandom(LXMessage.DESTINATION_LENGTH)
+            _, lxm_data, tid, stamp = _make_raw_pn_message(dest, body_len=200)
+            router.propagation_entries[tid] = [dest, "/dev/null", time.time(), len(lxm_data), [], [static_hash], 22.5, 4096]
+            static_peer._um_counts_synced = False
+            with mock.patch.object(static_peer, "sync") as spy_sync:
+                router.sync_peers()
+                spy_sync.assert_called_once()
+            self.assertIn(static_hash, router.peers)
+
+
 if __name__ == "__main__":
     unittest.main()
