@@ -254,6 +254,21 @@ def apply_config():
         else:
             active_configuration["filter_wan_inbound_by_local_interest"] = False
 
+        if "propagation" in lxmd_config and "local_interest_ttl_days" in lxmd_config["propagation"]:
+            active_configuration["local_interest_ttl_days"] = max(1.0, lxmd_config["propagation"].as_float("local_interest_ttl_days"))
+        else:
+            active_configuration["local_interest_ttl_days"] = LXMF.LXMRouter.LOCAL_INTEREST_TTL / (24*60*60)
+
+        if "propagation" in lxmd_config and "filter_wan_exempt_static_peers" in lxmd_config["propagation"]:
+            active_configuration["filter_wan_exempt_static_peers"] = lxmd_config["propagation"].as_bool("filter_wan_exempt_static_peers")
+        else:
+            active_configuration["filter_wan_exempt_static_peers"] = True
+
+        if "propagation" in lxmd_config and "filter_wan_fail_closed" in lxmd_config["propagation"]:
+            active_configuration["filter_wan_fail_closed"] = lxmd_config["propagation"].as_bool("filter_wan_fail_closed")
+        else:
+            active_configuration["filter_wan_fail_closed"] = True
+
         # Load various settings
         if "logging" in lxmd_config and "loglevel" in lxmd_config["logging"]:
             targetloglevel = lxmd_config["logging"].as_int("loglevel")
@@ -431,6 +446,9 @@ def program_setup(configdir = None, rnsconfigdir = None, run_pn = False, on_inbo
         pn_stamp_throttle = active_configuration["propagation_stamp_throttle"],
         filter_wan_inbound_by_local_interest = active_configuration["filter_wan_inbound_by_local_interest"],
         local_interest_path = localinterestpath,
+        local_interest_ttl_days = active_configuration["local_interest_ttl_days"],
+        filter_wan_exempt_static_peers = active_configuration["filter_wan_exempt_static_peers"],
+        filter_wan_fail_closed = active_configuration["filter_wan_fail_closed"],
         name = active_configuration["node_name"])
     
     message_router.register_delivery_callback(lxmf_delivery)
@@ -1177,6 +1195,16 @@ autopeer_maxdepth = 6
 # system, it's a good idea to change this to 1.
 
 # max_inbound_syncs = 3
+
+# Opt-in WAN flood protection for edge gateways bridged to
+# MODE_BOUNDARY hubs (e.g. public TCP hubs). Drops non-local
+# WAN propagation traffic before stamp validation while
+# keeping local RF/LAN/AutoInterface traffic untouched.
+
+# filter_wan_inbound_by_local_interest = no
+# local_interest_ttl_days = 180
+# filter_wan_exempt_static_peers = yes
+# filter_wan_fail_closed = yes
 
 # By default, any destination is allowed to
 # connect and download messages, but you can

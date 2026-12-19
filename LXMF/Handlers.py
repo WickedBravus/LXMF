@@ -60,6 +60,11 @@ class LXMFPropagationAnnounceHandler:
 
                 if self.lxmrouter.propagation_node:
                     if pn_announce_data_is_valid(app_data):
+                        try:
+                            self.lxmrouter.note_propagation_announce_peer(destination_hash)
+                        except Exception as e:
+                            RNS.log(f"Could not evaluate local peer status for propagation announce. The contained exception was: {e}", RNS.LOG_DEBUG)
+
                         data                               = msgpack.unpackb(app_data)
                         node_timebase                      = int(data[1])
                         propagation_enabled                =     data[2]

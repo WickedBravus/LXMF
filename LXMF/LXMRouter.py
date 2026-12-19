@@ -78,8 +78,9 @@ class LXMRouter:
     INVALID_STAMP_LRU_MAX           = 4096
     FILTERED_NONLOCAL_LRU_MAX       = 16384
     PN_STAMP_MAX_CONSECUTIVE_INVALID = 10
-    LOCAL_INTEREST_TTL              = 30*24*60*60
+    LOCAL_INTEREST_TTL              = 180*24*60*60
     LOCAL_INTEREST_MAX              = 4096
+    LOCAL_PROPAGATION_PEERS_MAX     = 512
     INTERFACE_MODE_CACHE_TTL        = 60
     INTERFACE_MODE_MISS_COOLDOWN    = 5
 
@@ -124,7 +125,8 @@ class LXMRouter:
                  peering_cost=PEERING_COST, max_peering_cost=MAX_PEERING_COST, max_inbound_syncs=MAX_INBOUND_SYNCS,
                  sequential_validation=SEQUENTIAL_VALIDATION, static_sequential=STATIC_SEQUENTIAL,
                  pn_stamp_throttle=PN_STAMP_THROTTLE, filter_wan_inbound_by_local_interest=False,
-                 local_interest_path=None):
+                 local_interest_path=None, local_interest_ttl_days=None,
+                 filter_wan_exempt_static_peers=True, filter_wan_fail_closed=True):
 
         random.seed(os.urandom(10))
 
@@ -154,6 +156,12 @@ class LXMRouter:
         self.propagation_node_start_time = None
         self.pn_stamp_throttle = pn_stamp_throttle
         self.filter_wan_inbound_by_local_interest = bool(filter_wan_inbound_by_local_interest)
+        self.filter_wan_exempt_static_peers = bool(filter_wan_exempt_static_peers)
+        self.filter_wan_fail_closed = bool(filter_wan_fail_closed)
+        if local_interest_ttl_days is None:
+            self.local_interest_ttl = self.LOCAL_INTEREST_TTL
+        else:
+            self.local_interest_ttl = max(1.0, float(local_interest_ttl_days)) * 24 * 60 * 60
         self.local_interest_path = local_interest_path
 
         if storagepath == None: raise ValueError("LXMF cannot be initialised without a storage path")
@@ -227,10 +235,13 @@ class LXMRouter:
         self.filtered_nonlocal_ids = OrderedDict()
         self.local_interest_lock = threading.Lock()
         self.local_interest_destinations = OrderedDict()
+        self.local_propagation_peers_lock = threading.Lock()
+        self.local_propagation_peers = OrderedDict()
         self._interface_mode_cache_lock = threading.Lock()
         self._interface_mode_cache = {}
         self._interface_mode_cache_updated = 0.0
         self._interface_mode_miss_refresh_at = 0.0
+        self._has_online_boundary_interface = True
         self.exit_handler_running = False
 
         for destination_type in self.REQUIRED_DESTINATION_TYPES:
@@ -648,7 +659,7 @@ class LXMRouter:
             items = []
             for dest_hash, ts in raw.items():
                 if isinstance(dest_hash, bytes) and len(dest_hash) == LXMessage.DESTINATION_LENGTH and isinstance(ts, (int, float)):
-                    if now - ts <= self.LOCAL_INTEREST_TTL:
+                    if now - ts <= self.local_interest_ttl:
                         items.append((dest_hash, float(ts)))
             items.sort(key=lambda item: item[1])
             if len(items) > self.LOCAL_INTEREST_MAX:
@@ -689,7 +700,7 @@ class LXMRouter:
         now = time.time()
         mutated = False
         with self.local_interest_lock:
-            expired = [dh for dh, ts in self.local_interest_destinations.items() if now - ts > self.LOCAL_INTEREST_TTL]
+            expired = [dh for dh, ts in self.local_interest_destinations.items() if now - ts > self.local_interest_ttl]
             for dh in expired:
                 self.local_interest_destinations.pop(dh, None)
                 mutated = True
@@ -717,7 +728,7 @@ class LXMRouter:
             ts = self.local_interest_destinations.get(destination_hash)
             if ts is None:
                 return False
-            if now - ts > self.LOCAL_INTEREST_TTL:
+            if now - ts > self.local_interest_ttl:
                 self.local_interest_destinations.pop(destination_hash, None)
                 if self.local_interest_path:
                     self._save_local_interest_unlocked()
@@ -745,16 +756,32 @@ class LXMRouter:
             stats = rns_instance.get_interface_stats()
             if isinstance(stats, dict) and isinstance(stats.get("interfaces"), list):
                 mapping = {}
+                has_online_boundary = False
                 for iface in stats["interfaces"]:
                     if isinstance(iface, dict):
                         name = iface.get("name")
                         mode = iface.get("mode")
                         if isinstance(name, str) and mode is not None:
                             mapping[name] = mode
+                        if mode == RNS.Interfaces.Interface.Interface.MODE_BOUNDARY and bool(iface.get("status")):
+                            iface_type = iface.get("type")
+                            if iface_type in ("TCPServerInterface", "BackboneInterface"):
+                                if (iface.get("clients") or 0) > 0:
+                                    has_online_boundary = True
+                            else:
+                                has_online_boundary = True
                 self._interface_mode_cache = mapping
+                self._has_online_boundary_interface = has_online_boundary
                 self._interface_mode_cache_updated = now
         except Exception:
             pass
+
+    def _has_online_boundary_interface_cached(self):
+        now = time.time()
+        with self._interface_mode_cache_lock:
+            if self._interface_mode_cache_updated == 0.0 or (now - self._interface_mode_cache_updated >= self.INTERFACE_MODE_CACHE_TTL):
+                self._refresh_interface_mode_cache_unlocked(now)
+            return self._has_online_boundary_interface
 
     def _get_interface_mode(self, if_name):
         if not isinstance(if_name, str) or not if_name or if_name == "None":
@@ -770,16 +797,50 @@ class LXMRouter:
                 mode = self._interface_mode_cache.get(if_name)
             return mode
 
+    def note_propagation_announce_peer(self, destination_hash):
+        if not isinstance(destination_hash, (bytes, bytearray)):
+            return False
+        destination_hash = bytes(destination_hash)
+        if_name = self._get_next_hop_if_name_safe(destination_hash)
+        if if_name is None:
+            return False
+        if not (if_name.startswith("LocalInterface[") or if_name.startswith("Shared Instance[")):
+            mode = self._get_interface_mode(if_name)
+            if mode is None:
+                return False
+            if mode == RNS.Interfaces.Interface.Interface.MODE_BOUNDARY:
+                with self.local_propagation_peers_lock:
+                    self.local_propagation_peers.pop(destination_hash, None)
+                return False
+        with self.local_propagation_peers_lock:
+            self.local_propagation_peers[destination_hash] = time.time()
+            self.local_propagation_peers.move_to_end(destination_hash)
+            while len(self.local_propagation_peers) > self.LOCAL_PROPAGATION_PEERS_MAX:
+                self.local_propagation_peers.popitem(last=False)
+        return True
+
     def _is_boundary_peer(self, peer_destination_hash):
         if_name = self._get_next_hop_if_name_safe(peer_destination_hash)
         if if_name is None:
-            return True
+            with self.local_propagation_peers_lock:
+                if peer_destination_hash in self.local_propagation_peers:
+                    self.local_propagation_peers.move_to_end(peer_destination_hash)
+                    return False
+            if not self._has_online_boundary_interface_cached():
+                return False
+            return self.filter_wan_fail_closed
         if if_name.startswith("LocalInterface[") or if_name.startswith("Shared Instance["):
             return False
         mode = self._get_interface_mode(if_name)
         if mode is None:
+            if not self._has_online_boundary_interface_cached():
+                return False
+            return self.filter_wan_fail_closed
+        if mode == RNS.Interfaces.Interface.Interface.MODE_BOUNDARY:
+            with self.local_propagation_peers_lock:
+                self.local_propagation_peers.pop(peer_destination_hash, None)
             return True
-        return mode == RNS.Interfaces.Interface.Interface.MODE_BOUNDARY
+        return False
 
     def note_delivery_announce_interest(self, destination_hash):
         hops = RNS.Transport.hops_to(destination_hash)
@@ -2913,6 +2974,7 @@ class LXMRouter:
                     RNS.log(f"Peering key validated for incoming offer in {RNS.prettytime(td)}", RNS.LOG_DEBUG)
                     self.validated_peer_links[link_id] = True
                     self._mark_peer_inbound_liveness(remote_hash)
+                    is_static_exempt = self.filter_wan_exempt_static_peers and remote_hash in self.static_peers
                     with self.inbound_filter_lru_lock:
                         for transient_id in transient_ids:
                             if transient_id in self.propagation_entries:
@@ -2920,7 +2982,7 @@ class LXMRouter:
                             if transient_id in self.invalid_stamp_ids:
                                 self.invalid_stamp_ids.move_to_end(transient_id)
                                 continue
-                            if remote_hash not in self.static_peers and transient_id in self.filtered_nonlocal_ids:
+                            if not is_static_exempt and transient_id in self.filtered_nonlocal_ids:
                                 self.filtered_nonlocal_ids.move_to_end(transient_id)
                                 continue
                             wanted_ids.append(transient_id)
@@ -3015,7 +3077,8 @@ class LXMRouter:
                         messages_to_validate = messages
                         filtered_nonlocal_count = 0
                         try:
-                            if self.filter_wan_inbound_by_local_interest and peering_key_valid and remote_hash != None and remote_hash not in self.static_peers and self._is_boundary_peer(remote_hash):
+                            is_static_exempt = self.filter_wan_exempt_static_peers and remote_hash in self.static_peers
+                            if self.filter_wan_inbound_by_local_interest and peering_key_valid and remote_hash != None and not is_static_exempt and self._is_boundary_peer(remote_hash):
                                 messages_to_validate = []
                                 for raw in messages:
                                     if isinstance(raw, (bytes, bytearray)) and len(raw) > LXMessage.LXMF_OVERHEAD + LXStamper.STAMP_SIZE:

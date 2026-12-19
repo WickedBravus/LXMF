@@ -333,9 +333,28 @@ When `lxmd` started with `static_peers` whose identities were not yet cached in 
 
 ---
 
+### Patch 19 — Grid-Down WAN-Offline Bypass, Local Propagation Peer LRU & WAN Filter Config Keys (`LXMRouter.py`, `Handlers.py`, `lxmd.py`)
+
+**Locations:** `LXMRouter.__init__()`, `_refresh_interface_mode_cache_unlocked()`, `_has_online_boundary_interface_cached()`, `note_propagation_announce_peer()`, `_is_boundary_peer()`, `offer_request()`, `propagation_resource_concluded()` (`LXMF/LXMRouter.py`), `LXMFPropagationAnnounceHandler.received_announce()` (`LXMF/Handlers.py`), `apply_config()` & `DEFAULT_CONFIG` (`LXMF/Utilities/lxmd.py`)
+
+#### Root Cause
+1. **Grid-down / path-cull blind spot under Patch 15:** When `filter_wan_inbound_by_local_interest = yes` was enabled and a node suffered a cold reboot during a WAN blackout—or when `RNS 1.6.2` evicted a non-static local LAN/AutoInterface (105m fast linger) or LoRa neighbor from its path table—`get_next_hop_if_name(remote_hash)` returned `None`, causing `_is_boundary_peer()` to fail closed (`True`) and silently drop local emergency syncs.
+2. **Standby "go-bag" expiration:** Hardcoded 30-day `LOCAL_INTEREST_TTL` expired locally seen standby devices that stayed powered off for >1 month, dropping incoming WAN-relayed messages unless pinned in `prioritise_destinations`.
+3. **Behavioral tunability:** Operators had no `[propagation]` config knobs to tune `local_interest` TTL, disable `static_peers` WAN exemption when intentionally pinning a WAN hub, or override unknown-interface fail-closed behavior.
+
+#### Exact Change
+- **`#15a` Grid-down WAN-offline bypass (`_refresh_interface_mode_cache_unlocked` / `_has_online_boundary_interface_cached`):** Tracks `_has_online_boundary_interface` inside the existing 60s `get_interface_stats()` refresh (zero extra RPC calls). Listening server interfaces (`TCPServerInterface`, `BackboneInterface`) with `clients == 0` are treated as offline so idle bound sockets do not falsely report WAN as online. When `if_name is None` or `mode is None`, `_is_boundary_peer()` refreshes an uninitialized/stale cache first and returns `False` if zero boundary interfaces are online. **RPC safety guardrail:** `_has_online_boundary_interface` initializes `True` (fail-closed) and is updated *only* when `get_interface_stats()` succeeds with a valid `interfaces` list, so transient `rnsd` IPC errors never disable WAN filtering.
+- **`#15b` Bounded local propagation peer LRU (`note_propagation_announce_peer`, cap `512`):** `LXMFPropagationAnnounceHandler.received_announce()` records propagation peers heard on verified non-boundary interfaces into `local_propagation_peers` (and evicts them immediately if heard on `MODE_BOUNDARY`). `_is_boundary_peer()` consults this LRU strictly when `if_name is None`, protecting culled local neighbors even while WAN hubs are online (and evicts if live resolution ever returns `MODE_BOUNDARY`).
+- **3 behavioral `[propagation]` config keys in `apply_config()` (no SIGHUP config-reloader added):**
+  - `local_interest_ttl_days` (default `180`, min `1`, replaces hardcoded 30-day TTL while `LOCAL_INTEREST_MAX = 4096` keeps RAM bounded).
+  - `filter_wan_exempt_static_peers` (default `yes`, honored consistently in both `offer_request()` and `propagation_resource_concluded()`).
+  - `filter_wan_fail_closed` (default `yes`, fallback when `if_name`/`mode` is unknown and WAN is online).
+
+---
+
 ## Automated Verification (`tests/test_scalability_patches.py`)
 
-Nine unit tests run directly against real `RNS 1.6.2` (`python3 -m unittest discover -s tests -v`):
+Twelve unit tests run directly against real `RNS 1.6.2` (`python3 -m unittest discover -s tests -v`):
 1. Physical block accounting (`entry[7]`) vs logical wire byte size (`entry[3]` / `get_size()`).
 2. Invalid-stamp LRU O(1) `/offer` skipping & sequential 10-consecutive-invalid abort.
 3. Single-pool 64-item chunked early abort excluding the unvalidated tail from `invalid_stamp_ids`.
@@ -345,6 +364,9 @@ Nine unit tests run directly against real `RNS 1.6.2` (`python3 -m unittest disc
 7. `LXMPeer.to_bytes()` / `from_bytes()` schema compatibility and `local_interest_path` atomic `0600` write firing strictly on membership mutation.
 8. Patch 17: pinned `static_peers` exempted from WAN `local_interest` drop and `filtered_nonlocal_ids` `/offer` skip while non-static WAN peers remain filtered.
 9. Patch 18: cold-boot `static_peers` (`last_heard == 0`) and >`MAX_UNREACHABLE` static peers never skipped by `sync_peers()`, periodic `request_path()` retry with progressive backoff (`30s → 120s`), non-static stale peer culling preserved, and clean reset after `router.peer()`.
+10. Patch 19 (`#15a`): grid-down WAN-offline bypass on cold boot, `TCPServerInterface`/`BackboneInterface` `clients == 0` vs `clients > 0` handling, and `rnsd` IPC failure preserving fail-closed state.
+11. Patch 19 (`#15b`): bounded 512-entry `local_propagation_peers` LRU (`announce → path cull → boundary override eviction` + cap enforcement).
+12. Patch 19 config keys: `local_interest_ttl_days` (180d default + custom override), `filter_wan_exempt_static_peers=no` (both resource and `/offer` stages), `filter_wan_fail_closed=no`, and `lxmd.apply_config()` parsing.
 
 ---
 
@@ -352,4 +374,4 @@ Nine unit tests run directly against real `RNS 1.6.2` (`python3 -m unittest disc
 
 - **Bugs #1–#9** (`1a5f238`, `2d380b3`) are pure defect fixes (deadlocks, crashes, memory leaks, access-control/accounting bugs) and are clean candidates for upstream PRs to `markqvist/LXMF`.
 - **Feature #10** (`3702d18`) is completely inert unless an operator or `systemd` unit sends `SIGHUP`.
-- **Scalability & Hardening Patches #11–#18** (`4a2fa1e`, `46b904c`, `458c506`, `eb1e882`) are 100% wire-compatible with upstream `LXMF 1.3.2`, keep `filter_wan_inbound_by_local_interest` disabled by default, and require zero `RNS` modifications.
+- **Scalability & Hardening Patches #11–#19** are 100% wire-compatible with upstream `LXMF 1.3.2`, keep `filter_wan_inbound_by_local_interest` disabled by default, and require zero `RNS` modifications.

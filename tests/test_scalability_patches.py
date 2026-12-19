@@ -13,13 +13,20 @@ import RNS.vendor.umsgpack as msgpack
 
 import LXMF
 import LXMF.LXStamper as LXStamper
-from LXMF.Handlers import LXMFDeliveryAnnounceHandler
+from LXMF.Handlers import LXMFDeliveryAnnounceHandler, LXMFPropagationAnnounceHandler
 from LXMF.LXMessage import LXMessage
 from LXMF.LXMPeer import LXMPeer
 from LXMF.LXMRouter import LXMRouter
 
 
-def _make_stub_router(tmpdir, filter_wan=False, local_interest_path=None):
+def _make_stub_router(
+    tmpdir,
+    filter_wan=False,
+    local_interest_path=None,
+    local_interest_ttl_days=None,
+    filter_wan_exempt_static_peers=True,
+    filter_wan_fail_closed=True,
+):
     """Build an LXMRouter instance without starting live RNS network threads."""
     router = LXMRouter.__new__(LXMRouter)
     router.identity = RNS.Identity(create_keys=True)
@@ -63,16 +70,26 @@ def _make_stub_router(tmpdir, filter_wan=False, local_interest_path=None):
     router.unpeered_propagation_rx_bytes = 0
     router.message_storage_limit = None
     router.filter_wan_inbound_by_local_interest = filter_wan
+    router.filter_wan_exempt_static_peers = bool(filter_wan_exempt_static_peers)
+    router.filter_wan_fail_closed = bool(filter_wan_fail_closed)
+    router.local_interest_ttl = (
+        LXMRouter.LOCAL_INTEREST_TTL
+        if local_interest_ttl_days is None
+        else max(1.0, float(local_interest_ttl_days)) * 24 * 60 * 60
+    )
     router.local_interest_path = local_interest_path
     router.inbound_filter_lru_lock = threading.Lock()
     router.invalid_stamp_ids = OrderedDict()
     router.filtered_nonlocal_ids = OrderedDict()
     router.local_interest_lock = threading.Lock()
     router.local_interest_destinations = OrderedDict()
+    router.local_propagation_peers_lock = threading.Lock()
+    router.local_propagation_peers = OrderedDict()
     router._interface_mode_cache_lock = threading.Lock()
     router._interface_mode_cache = {}
     router._interface_mode_cache_updated = 0.0
     router._interface_mode_miss_refresh_at = 0.0
+    router._has_online_boundary_interface = True
     router.enqueue_peer_distribution = lambda tid, from_peer: router.peer_distribution_queue.append((tid, from_peer))
     router._load_local_interest()
     return router
@@ -670,6 +687,243 @@ class TestScalabilityPatches(unittest.TestCase):
                 router.sync_peers()
                 spy_sync.assert_called_once()
             self.assertIn(static_hash, router.peers)
+
+    # ------------------------------------------------------------------
+    # 7. Patch 19 (#15a): Grid-down WAN-offline bypass, server-interface
+    #    clients==0 handling, cold-boot cache refresh, and RPC guardrail
+    # ------------------------------------------------------------------
+    def test_grid_down_wan_offline_bypass_server_clients_and_rpc_guardrail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            router = _make_stub_router(tmp, filter_wan=True)
+            unknown_peer = os.urandom(LXMessage.DESTINATION_LENGTH)
+            MODE_BOUNDARY = RNS.Interfaces.Interface.Interface.MODE_BOUNDARY
+            MODE_INTERNAL = RNS.Interfaces.Interface.Interface.MODE_INTERNAL
+
+            fake_rns = mock.MagicMock()
+            fake_rns.get_next_hop_if_name.return_value = None
+
+            # 1. Cold-boot RPC failure (None or exception) -> MUST stay fail-closed (True), never open floodgates!
+            fake_rns.get_interface_stats.return_value = None
+            with mock.patch.object(RNS.Reticulum, "get_instance", return_value=fake_rns):
+                self.assertTrue(router._is_boundary_peer(unknown_peer))
+
+            fake_rns.get_interface_stats.side_effect = RuntimeError("rnsd ipc hiccup")
+            with mock.patch.object(RNS.Reticulum, "get_instance", return_value=fake_rns):
+                self.assertTrue(router._is_boundary_peer(unknown_peer))
+            fake_rns.get_interface_stats.side_effect = None
+
+            # 2. Cold-boot grid-down: boundary TCPClient offline + TCPServerInterface & BackboneInterface
+            #    listening with clients==0 -> zero online boundary interfaces -> bypass returns False!
+            fake_rns.get_interface_stats.return_value = {
+                "interfaces": [
+                    {"name": "UDPInterface[RustLoRaPrimary]", "type": "UDPInterface", "mode": MODE_INTERNAL, "status": True, "clients": None},
+                    {"name": "TCPInterface[PublicWAN]", "type": "TCPClientInterface", "mode": MODE_BOUNDARY, "status": False, "clients": None},
+                    {"name": "TCPServerInterface[BoundSrv]", "type": "TCPServerInterface", "mode": MODE_BOUNDARY, "status": True, "clients": 0},
+                    {"name": "BackboneInterface[BoundBB]", "type": "BackboneInterface", "mode": MODE_BOUNDARY, "status": True, "clients": 0},
+                ]
+            }
+            self.assertEqual(router._interface_mode_cache_updated, 0.0)
+            with mock.patch.object(RNS.Reticulum, "get_instance", return_value=fake_rns):
+                self.assertFalse(router._is_boundary_peer(unknown_peer))
+            self.assertGreater(router._interface_mode_cache_updated, 0.0)
+            self.assertFalse(router._has_online_boundary_interface)
+
+            # 3. Boundary TCPServerInterface with clients > 0 -> WAN is online -> fail-closed (True)!
+            router._interface_mode_cache_updated = 0.0
+            fake_rns.get_interface_stats.return_value = {
+                "interfaces": [
+                    {"name": "TCPServerInterface[BoundSrv]", "type": "TCPServerInterface", "mode": MODE_BOUNDARY, "status": True, "clients": 1},
+                ]
+            }
+            with mock.patch.object(RNS.Reticulum, "get_instance", return_value=fake_rns):
+                self.assertTrue(router._is_boundary_peer(unknown_peer))
+            self.assertTrue(router._has_online_boundary_interface)
+
+            # 4. Transient RPC hiccup while WAN was online MUST preserve last known True (stay fail-closed)!
+            router._interface_mode_cache_updated = time.time() - (router.INTERFACE_MODE_CACHE_TTL + 5)
+            fake_rns.get_interface_stats.return_value = None
+            with mock.patch.object(RNS.Reticulum, "get_instance", return_value=fake_rns):
+                self.assertTrue(router._is_boundary_peer(unknown_peer))
+            self.assertTrue(router._has_online_boundary_interface)
+
+            # 5. Boundary TCPClientInterface online -> fail-closed (True)
+            router._interface_mode_cache_updated = 0.0
+            fake_rns.get_interface_stats.return_value = {
+                "interfaces": [
+                    {"name": "TCPInterface[PublicWAN]", "type": "TCPClientInterface", "mode": MODE_BOUNDARY, "status": True, "clients": None},
+                ]
+            }
+            with mock.patch.object(RNS.Reticulum, "get_instance", return_value=fake_rns):
+                self.assertTrue(router._is_boundary_peer(unknown_peer))
+
+    # ------------------------------------------------------------------
+    # 8. Patch 19 (#15b): Bounded 512-entry LRU of local non-boundary
+    #    propagation peers (announce -> path cull -> boundary override)
+    # ------------------------------------------------------------------
+    def test_local_propagation_peer_lru_announce_cull_boundary_evict_and_cap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            router = _make_stub_router(tmp, filter_wan=True)
+            handler = LXMFPropagationAnnounceHandler(router)
+            router.get_outbound_propagation_node = lambda: None
+
+            MODE_BOUNDARY = RNS.Interfaces.Interface.Interface.MODE_BOUNDARY
+            MODE_INTERNAL = RNS.Interfaces.Interface.Interface.MODE_INTERNAL
+
+            local_peer_hash = os.urandom(LXMessage.DESTINATION_LENGTH)
+            app_data = msgpack.packb([
+                False,
+                int(time.time()),
+                True,
+                256,
+                10240,
+                [16, 3, 18],
+                {LXMF.PN_META_IMPL_NAME: b"LXMF", LXMF.PN_META_VERSION: b"1.3.2"},
+            ])
+
+            fake_rns = mock.MagicMock()
+            fake_rns.get_interface_stats.return_value = {
+                "interfaces": [
+                    {"name": "UDPInterface[RustLoRaPrimary]", "type": "UDPInterface", "mode": MODE_INTERNAL, "status": True, "clients": None},
+                    {"name": "TCPInterface[PublicWAN]", "type": "TCPClientInterface", "mode": MODE_BOUNDARY, "status": True, "clients": None},
+                ]
+            }
+
+            with mock.patch.object(RNS.Reticulum, "get_instance", return_value=fake_rns):
+                # 1. Peer announces over local non-boundary interface -> remembered in local_propagation_peers
+                fake_rns.get_next_hop_if_name.return_value = "UDPInterface[RustLoRaPrimary]"
+                handler.received_announce(local_peer_hash, None, app_data, b"pkt1", False)
+                self.assertIn(local_peer_hash, router.local_propagation_peers)
+
+                # 2. Path is later culled (if_name is None) while WAN hub IS online -> still treated as local (False)!
+                fake_rns.get_next_hop_if_name.return_value = None
+                self.assertFalse(router._is_boundary_peer(local_peer_hash))
+
+                # 3. Peer is later heard on MODE_BOUNDARY -> evicted from local_propagation_peers!
+                fake_rns.get_next_hop_if_name.return_value = "TCPInterface[PublicWAN]"
+                handler.received_announce(local_peer_hash, None, app_data, b"pkt2", False)
+                self.assertNotIn(local_peer_hash, router.local_propagation_peers)
+
+                # 4. If culled again after boundary override -> fails closed (True)!
+                fake_rns.get_next_hop_if_name.return_value = None
+                self.assertTrue(router._is_boundary_peer(local_peer_hash))
+
+                # 5. Bounded cap at LOCAL_PROPAGATION_PEERS_MAX (512)
+                fake_rns.get_next_hop_if_name.return_value = "UDPInterface[RustLoRaPrimary]"
+                peers_seq = [os.urandom(LXMessage.DESTINATION_LENGTH) for _ in range(router.LOCAL_PROPAGATION_PEERS_MAX + 25)]
+                for ph in peers_seq:
+                    router.note_propagation_announce_peer(ph)
+                self.assertEqual(len(router.local_propagation_peers), router.LOCAL_PROPAGATION_PEERS_MAX)
+                self.assertNotIn(peers_seq[0], router.local_propagation_peers)
+                self.assertIn(peers_seq[-1], router.local_propagation_peers)
+
+    # ------------------------------------------------------------------
+    # 9. Patch 19: Behavioral config keys (local_interest_ttl_days,
+    #    filter_wan_exempt_static_peers, filter_wan_fail_closed) + lxmd
+    # ------------------------------------------------------------------
+    def test_wan_filter_config_keys_and_lxmd_apply_config(self):
+        from RNS.vendor.configobj import ConfigObj
+        import LXMF.Utilities.lxmd as lxmd_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Default local_interest_ttl_days = 180 -> 45-day go-bag entry is VALID, 181-day entry EXPIRES
+            router_default = _make_stub_router(tmp, filter_wan=True)
+            self.assertEqual(router_default.local_interest_ttl, 180 * 24 * 60 * 60)
+            gobag_45d = os.urandom(LXMessage.DESTINATION_LENGTH)
+            gobag_181d = os.urandom(LXMessage.DESTINATION_LENGTH)
+            router_default.local_interest_destinations[gobag_45d] = time.time() - (45 * 86400)
+            router_default.local_interest_destinations[gobag_181d] = time.time() - (181 * 86400)
+            self.assertTrue(router_default.is_local_interest(gobag_45d))
+            self.assertFalse(router_default.is_local_interest(gobag_181d))
+
+            # Custom short TTL = 7 days -> 8-day entry expires
+            router_7d = _make_stub_router(tmp, filter_wan=True, local_interest_ttl_days=7)
+            gobag_8d = os.urandom(LXMessage.DESTINATION_LENGTH)
+            router_7d.local_interest_destinations[gobag_8d] = time.time() - (8 * 86400)
+            self.assertFalse(router_7d.is_local_interest(gobag_8d))
+
+            # 2. filter_wan_fail_closed = False -> unknown peer with WAN online fails open (False)
+            router_open = _make_stub_router(tmp, filter_wan=True, filter_wan_fail_closed=False)
+            fake_rns = mock.MagicMock()
+            fake_rns.get_next_hop_if_name.return_value = None
+            fake_rns.get_interface_stats.return_value = {
+                "interfaces": [
+                    {"name": "TCPInterface[PublicWAN]", "type": "TCPClientInterface", "mode": RNS.Interfaces.Interface.Interface.MODE_BOUNDARY, "status": True, "clients": None},
+                ]
+            }
+            with mock.patch.object(RNS.Reticulum, "get_instance", return_value=fake_rns):
+                self.assertFalse(router_open._is_boundary_peer(os.urandom(LXMessage.DESTINATION_LENGTH)))
+
+            # 3. filter_wan_exempt_static_peers = False -> static_peer IS filtered at both resource & /offer stages
+            router_strict = _make_stub_router(tmp, filter_wan=True, filter_wan_exempt_static_peers=False)
+            static_id = RNS.Identity(create_keys=True)
+            static_hash = RNS.Destination.hash(static_id, LXMF.APP_NAME, "propagation")
+            router_strict.static_peers.append(static_hash)
+            router_strict.peers[static_hash] = LXMPeer(router_strict, static_hash)
+
+            stranger_dest = os.urandom(LXMessage.DESTINATION_LENGTH)
+            raw_msg, _, tid, _ = _make_raw_pn_message(stranger_dest, body_len=240)
+            link = _FakeLink(b"strict_static_link", static_id)
+            router_strict.validated_peer_links[link.link_id] = True
+            router_strict.accepted_offer_links[link.link_id] = router_strict.OFFER_TRANSFERRING
+
+            with mock.patch.object(router_strict, "_is_boundary_peer", return_value=True), \
+                 mock.patch.object(LXStamper, "validate_pn_stamps") as mock_val, \
+                 mock.patch.object(LXStamper, "validate_peering_key", return_value=True):
+                router_strict.propagation_resource_concluded(_FakeResource([time.time(), [raw_msg]], link))
+                mock_val.assert_not_called()
+                self.assertIn(tid, router_strict.filtered_nonlocal_ids)
+                self.assertNotIn(tid, router_strict.propagation_entries)
+
+                # Subsequent /offer from same static_peer MUST also skip via filtered_nonlocal_ids!
+                offer_resp = router_strict.offer_request(
+                    LXMPeer.OFFER_REQUEST_PATH,
+                    [b"key", [tid]],
+                    request_id=b"req_strict",
+                    link_id=b"strict_link_2",
+                    remote_identity=static_id,
+                    requested_at=time.time(),
+                )
+                self.assertIs(offer_resp, False)
+
+            # 4. Verify lxmd.apply_config() parses defaults and explicit overrides cleanly
+            cfg_path = os.path.join(tmp, "lxmd.cfg")
+            with open(cfg_path, "w") as fh:
+                fh.write(
+                    "[propagation]\n"
+                    "enable_node = yes\n"
+                    "filter_wan_inbound_by_local_interest = yes\n"
+                    "local_interest_ttl_days = 120\n"
+                    "filter_wan_exempt_static_peers = no\n"
+                    "filter_wan_fail_closed = no\n"
+                )
+            old_cfg = getattr(lxmd_mod, "lxmd_config", None)
+            old_active = getattr(lxmd_mod, "active_configuration", None)
+            old_ign = getattr(lxmd_mod, "ignoredpath", None)
+            old_allowed = getattr(lxmd_mod, "allowedpath", None)
+            try:
+                lxmd_mod.ignoredpath = os.path.join(tmp, "ignored")
+                lxmd_mod.allowedpath = os.path.join(tmp, "allowed")
+                lxmd_mod.lxmd_config = ConfigObj(cfg_path)
+                lxmd_mod.apply_config()
+                self.assertTrue(lxmd_mod.active_configuration["filter_wan_inbound_by_local_interest"])
+                self.assertEqual(lxmd_mod.active_configuration["local_interest_ttl_days"], 120.0)
+                self.assertFalse(lxmd_mod.active_configuration["filter_wan_exempt_static_peers"])
+                self.assertFalse(lxmd_mod.active_configuration["filter_wan_fail_closed"])
+
+                # Defaults when omitted
+                with open(cfg_path, "w") as fh:
+                    fh.write("[propagation]\nenable_node = yes\n")
+                lxmd_mod.lxmd_config = ConfigObj(cfg_path)
+                lxmd_mod.apply_config()
+                self.assertFalse(lxmd_mod.active_configuration["filter_wan_inbound_by_local_interest"])
+                self.assertEqual(lxmd_mod.active_configuration["local_interest_ttl_days"], 180.0)
+                self.assertTrue(lxmd_mod.active_configuration["filter_wan_exempt_static_peers"])
+                self.assertTrue(lxmd_mod.active_configuration["filter_wan_fail_closed"])
+            finally:
+                lxmd_mod.lxmd_config = old_cfg
+                lxmd_mod.active_configuration = old_active
+                lxmd_mod.ignoredpath = old_ign
+                lxmd_mod.allowedpath = old_allowed
 
 
 if __name__ == "__main__":
