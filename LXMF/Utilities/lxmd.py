@@ -94,6 +94,13 @@ def apply_config():
             active_configuration["peer_stamp_cost"] = max(1, lxmd_config["lxmf"].as_float("stamp_cost"))
         else:
             active_configuration["peer_stamp_cost"] = 12.0
+
+        if "lxmf" in lxmd_config and "delivery_link_cost" in lxmd_config["lxmf"]:
+            active_configuration["delivery_link_cost"] = lxmd_config["lxmf"].as_float("delivery_link_cost")
+            if active_configuration["delivery_link_cost"] < 0:
+                active_configuration["delivery_link_cost"] = 0.0
+        else:
+            active_configuration["delivery_link_cost"] = LXMF.LXMRouter.DELIVERY_LINK_COST
         
         if "lxmf" in lxmd_config and "delivery_transfer_max_accepted_size" in lxmd_config["lxmf"]:
             active_configuration["delivery_transfer_max_accepted_size"] = lxmd_config["lxmf"].as_float("delivery_transfer_max_accepted_size")
@@ -220,6 +227,13 @@ def apply_config():
                 active_configuration["remote_peering_cost_max"] = 0
         else:
             active_configuration["remote_peering_cost_max"] = LXMF.LXMRouter.MAX_PEERING_COST
+
+        if "propagation" in lxmd_config and "propagation_link_cost" in lxmd_config["propagation"]:
+            active_configuration["propagation_link_cost"] = lxmd_config["propagation"].as_float("propagation_link_cost")
+            if active_configuration["propagation_link_cost"] < 0:
+                active_configuration["propagation_link_cost"] = 0.0
+        else:
+            active_configuration["propagation_link_cost"] = LXMF.LXMRouter.PROPAGATION_LINK_COST
         
         if "propagation" in lxmd_config and "prioritise_destinations" in lxmd_config["propagation"]:
             active_configuration["prioritised_lxmf_destinations"] = lxmd_config["propagation"].as_list("prioritise_destinations")
@@ -449,6 +463,8 @@ def program_setup(configdir = None, rnsconfigdir = None, run_pn = False, on_inbo
         local_interest_ttl_days = active_configuration["local_interest_ttl_days"],
         filter_wan_exempt_static_peers = active_configuration["filter_wan_exempt_static_peers"],
         filter_wan_fail_closed = active_configuration["filter_wan_fail_closed"],
+        propagation_link_cost = active_configuration["propagation_link_cost"],
+        delivery_link_cost = active_configuration["delivery_link_cost"],
         name = active_configuration["node_name"])
     
     message_router.register_delivery_callback(lxmf_delivery)
@@ -1206,6 +1222,10 @@ autopeer_maxdepth = 6
 # filter_wan_exempt_static_peers = yes
 # filter_wan_fail_closed = yes
 
+# Optional Reticulum link-request stamp cost for the propagation destination.
+# Defaults to 0.0 while upstream Reticulum 1.6.2 transit path-poisoning is unpatched.
+# propagation_link_cost = 0.0  # change back to 3.25 when markqvist/Reticulum is patched
+
 # By default, any destination is allowed to
 # connect and download messages, but you can
 # optionally restrict this. If you enable
@@ -1239,6 +1259,9 @@ announce_at_start = no
 # incoming messages.
 
 # stamp_cost = 12
+
+# Optional Reticulum link-request stamp cost for the delivery destination (default: 3.25).
+# delivery_link_cost = 3.25
 
 # The maximum accepted unpacked size for mes-
 # sages received directly from other peers,

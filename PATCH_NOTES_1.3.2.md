@@ -352,9 +352,29 @@ When `lxmd` started with `static_peers` whose identities were not yet cached in 
 
 ---
 
+### Patch 20 — Configurable Link Costs & Public-Testnet Propagation Mitigation (`LXMRouter.py`, `lxmd.py`)
+
+**Locations:** `LXMRouter.PROPAGATION_LINK_COST`, `LXMRouter.__init__()`, `register_delivery_identity()`, `enable_propagation()` (`LXMF/LXMRouter.py`), `apply_config()`, `program_setup()`, `__default_lxmd_config__` (`LXMF/Utilities/lxmd.py`)
+
+#### Root Cause
+In upstream `Reticulum 1.6.2`, two transport defects interact destructively on public testnet hubs (such as `rmap.world:4242` and `rns.stoppedcold.com:4242`) whenever an LXMF propagation destination advertises a non-zero link-request stamp cost (`PROPAGATION_LINK_COST = 3.25`):
+1. `RNS/Transport.py:2437` inserts transit `LINKREQUEST` packets into `Transport.link_table` without verifying the link-request stamp against `RNS.Identity.recall_link_cost()`. Any single under-stamped or pre-`1.6` `LINKREQUEST` is silently dropped at `RNS/Link.py:198`, times out at `IDX_LT_PROOF_TMO`, and poisons the hub's healthy `1-hop` route to `STATE_UNRESPONSIVE`.
+2. `RNS/Transport.py:4025` answers external `PATH_REQUEST`s from cached `T0` announces on shared transport instances (`rnsd` with `enable_transport = True` + `lxmd`), which upstream hubs reject at `Transport.py:2631` (`announce_emitted > path_timebase`), preventing self-healing until the next periodic announce (3–6 hours).
+
+Full technical root cause, minimal reproducer, and upstream-ready `RNS/Transport.py` patches are documented in [`WickedBravus/Reticulum` `1.6.2_PATCHES.md`](https://github.com/WickedBravus/Reticulum/blob/master/1.6.2_PATCHES.md).
+
+Because edge operators cannot force public third-party hubs to upgrade `RNS` immediately, setting `PROPAGATION_LINK_COST = 0.0` is the **least intrusive edge-side mitigation**: `stamp_valid(peer_pub_bytes, 0.0, material)` always returns `True`, preventing silent proof drops at `RNS/Link.py:198` and eliminating hub path-poisoning while keeping `RNS` (`[stamps]`) and `DELIVERY_LINK_COST = 3.25` completely untouched.
+
+#### Exact Change
+- Changed `LXMRouter.PROPAGATION_LINK_COST` from `3.25` to `0.0  # change back to 3.25 when markqvist/Reticulum is patched`; kept `LXMRouter.DELIVERY_LINK_COST = 3.25` untouched.
+- Added optional `propagation_link_cost=None` and `delivery_link_cost=None` kwargs to `LXMRouter.__init__()`, defaulting to `self.PROPAGATION_LINK_COST` (`0.0`) and `self.DELIVERY_LINK_COST` (`3.25`), clamping `< 0.0` to `0.0`, and wired `self.delivery_link_cost` / `self.propagation_link_cost` into `set_link_cost(...)` in `register_delivery_identity()` and `enable_propagation()`.
+- Added optional float config parsing in `lxmd.py` `apply_config()` matching stock `ConfigObj` `as_float()` style (`[propagation] propagation_link_cost` and `[lxmf] delivery_link_cost`, clamped `>= 0.0`), passed both into `LXMRouter(...)`, and documented both as commented defaults in `__default_lxmd_config__`.
+
+---
+
 ## Automated Verification (`tests/test_scalability_patches.py`)
 
-Twelve unit tests run directly against real `RNS 1.6.2` (`python3 -m unittest discover -s tests -v`):
+Thirteen unit tests run directly against real `RNS 1.6.2` (`python3 -m unittest discover -s tests -v`):
 1. Physical block accounting (`entry[7]`) vs logical wire byte size (`entry[3]` / `get_size()`).
 2. Invalid-stamp LRU O(1) `/offer` skipping & sequential 10-consecutive-invalid abort.
 3. Single-pool 64-item chunked early abort excluding the unvalidated tail from `invalid_stamp_ids`.
@@ -367,6 +387,7 @@ Twelve unit tests run directly against real `RNS 1.6.2` (`python3 -m unittest di
 10. Patch 19 (`#15a`): grid-down WAN-offline bypass on cold boot, `TCPServerInterface`/`BackboneInterface` `clients == 0` vs `clients > 0` handling, and `rnsd` IPC failure preserving fail-closed state.
 11. Patch 19 (`#15b`): bounded 512-entry `local_propagation_peers` LRU (`announce → path cull → boundary override eviction` + cap enforcement).
 12. Patch 19 config keys: `local_interest_ttl_days` (180d default + custom override), `filter_wan_exempt_static_peers=no` (both resource and `/offer` stages), `filter_wan_fail_closed=no`, and `lxmd.apply_config()` parsing.
+13. Patch 20 link-cost configurability: `PROPAGATION_LINK_COST == 0.0`, `DELIVERY_LINK_COST == 3.25`, `LXMRouter` kwargs + negative clamping + `set_link_cost()` application, and `lxmd.apply_config()` defaults/overrides/clamping (plus live `RNS.Identity.recall_link_cost()` verification).
 
 ---
 
@@ -375,3 +396,4 @@ Twelve unit tests run directly against real `RNS 1.6.2` (`python3 -m unittest di
 - **Bugs #1–#9** (`1a5f238`, `2d380b3`) are pure defect fixes (deadlocks, crashes, memory leaks, access-control/accounting bugs) and are clean candidates for upstream PRs to `markqvist/LXMF`.
 - **Feature #10** (`3702d18`) is completely inert unless an operator or `systemd` unit sends `SIGHUP`.
 - **Scalability & Hardening Patches #11–#19** are 100% wire-compatible with upstream `LXMF 1.3.2`, keep `filter_wan_inbound_by_local_interest` disabled by default, and require zero `RNS` modifications.
+- **Patch #20** (`propagation_link_cost = 0.0` default + config keys) is an intentional interim edge mitigation for nodes operating on unpatched `RNS 1.6.2` public testnets; operators on private patched hubs can set `propagation_link_cost = 3.25` in `~/.lxmd/config`, and the default should revert to `3.25` once upstream `markqvist/Reticulum` patches `1.6.2`.

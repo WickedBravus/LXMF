@@ -51,7 +51,7 @@ class LXMRouter:
     NODE_ANNOUNCE_DELAY   = 20
 
     DELIVERY_LINK_COST    = 3.25
-    PROPAGATION_LINK_COST = 3.25
+    PROPAGATION_LINK_COST = 0.0  # change back to 3.25 when markqvist/Reticulum is patched
 
     MAX_PEERS             = 20
     AUTOPEER              = True
@@ -126,7 +126,8 @@ class LXMRouter:
                  sequential_validation=SEQUENTIAL_VALIDATION, static_sequential=STATIC_SEQUENTIAL,
                  pn_stamp_throttle=PN_STAMP_THROTTLE, filter_wan_inbound_by_local_interest=False,
                  local_interest_path=None, local_interest_ttl_days=None,
-                 filter_wan_exempt_static_peers=True, filter_wan_fail_closed=True):
+                 filter_wan_exempt_static_peers=True, filter_wan_fail_closed=True,
+                 propagation_link_cost=None, delivery_link_cost=None):
 
         random.seed(os.urandom(10))
 
@@ -195,6 +196,8 @@ class LXMRouter:
         self.propagation_stamp_cost_flexibility = propagation_cost_flexibility
         self.peering_cost                       = peering_cost
         self.max_peering_cost                   = max_peering_cost
+        self.propagation_link_cost              = max(0.0, float(self.PROPAGATION_LINK_COST if propagation_link_cost is None else propagation_link_cost))
+        self.delivery_link_cost                 = max(0.0, float(self.DELIVERY_LINK_COST if delivery_link_cost is None else delivery_link_cost))
         self.enforce_ratchets                   = enforce_ratchets
         self._enforce_stamps                    = enforce_stamps
         self.__stamp_costs_dirty                = False
@@ -453,7 +456,7 @@ class LXMRouter:
 
         delivery_destination = RNS.Destination(identity, RNS.Destination.IN, RNS.Destination.SINGLE, APP_NAME, "delivery")
         if stamp_value: delivery_destination.set_value(stamp_value)
-        delivery_destination.set_link_cost(self.DELIVERY_LINK_COST)
+        delivery_destination.set_link_cost(self.delivery_link_cost)
         delivery_destination.enable_ratchets(f"{self.ratchetpath}/{RNS.hexrep(delivery_destination.hash, delimit=False)}.ratchets")
         delivery_destination.set_packet_callback(self.delivery_packet)
         delivery_destination.set_link_established_callback(self.delivery_link_established)
@@ -927,7 +930,7 @@ class LXMRouter:
         try:
             if not self.propagation_destination:
                 self.propagation_destination = RNS.Destination(self.identity, RNS.Destination.IN, RNS.Destination.SINGLE, APP_NAME, "propagation")
-                self.propagation_destination.set_link_cost(self.PROPAGATION_LINK_COST)
+                self.propagation_destination.set_link_cost(self.propagation_link_cost)
                 self.propagation_destination.set_default_app_data(self.get_propagation_node_app_data)
 
             self.messagepath = self.storagepath+"/messagestore"

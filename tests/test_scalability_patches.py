@@ -925,6 +925,118 @@ class TestScalabilityPatches(unittest.TestCase):
                 lxmd_mod.ignoredpath = old_ign
                 lxmd_mod.allowedpath = old_allowed
 
+    # ------------------------------------------------------------------
+    # 10. Patch 20: Configurable propagation_link_cost (default 0.0) and
+    #     delivery_link_cost (default 3.25), clamping, and lxmd config
+    # ------------------------------------------------------------------
+    def test_link_cost_defaults_overrides_and_lxmd_apply_config(self):
+        from RNS.vendor.configobj import ConfigObj
+        import LXMF.Utilities.lxmd as lxmd_mod
+
+        self.assertEqual(LXMRouter.PROPAGATION_LINK_COST, 0.0)
+        self.assertEqual(LXMRouter.DELIVERY_LINK_COST, 3.25)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Default LXMRouter.__init__ sets propagation_link_cost=0.0, delivery_link_cost=3.25
+            with mock.patch.object(RNS.Reticulum, "get_instance", return_value=mock.MagicMock()):
+                r_def = LXMRouter(storagepath=os.path.join(tmp, "def"))
+                self.assertEqual(r_def.propagation_link_cost, 0.0)
+                self.assertEqual(r_def.delivery_link_cost, 3.25)
+
+                # Explicit overrides + negative clamping
+                r_ovr = LXMRouter(storagepath=os.path.join(tmp, "ovr"), propagation_link_cost=3.25, delivery_link_cost=5.5)
+                self.assertEqual(r_ovr.propagation_link_cost, 3.25)
+                self.assertEqual(r_ovr.delivery_link_cost, 5.5)
+
+                r_neg = LXMRouter(storagepath=os.path.join(tmp, "neg"), propagation_link_cost=-4.0, delivery_link_cost=-1.5)
+                self.assertEqual(r_neg.propagation_link_cost, 0.0)
+                self.assertEqual(r_neg.delivery_link_cost, 0.0)
+
+                # Verify register_delivery_identity() and enable_propagation() apply the configured costs
+                with mock.patch.object(RNS, "Destination") as mock_dest_cls, \
+                     mock.patch.object(RNS.Transport, "register_announce_handler"):
+                    deliv_dest = mock.MagicMock()
+                    deliv_dest.hash = os.urandom(LXMessage.DESTINATION_LENGTH)
+                    prop_dest = mock.MagicMock()
+                    prop_dest.hash = os.urandom(LXMessage.DESTINATION_LENGTH)
+                    ctrl_dest = mock.MagicMock()
+                    ctrl_dest.hash = os.urandom(LXMessage.DESTINATION_LENGTH)
+                    mock_dest_cls.side_effect = [deliv_dest, prop_dest, ctrl_dest]
+
+                    r_def.register_delivery_identity(RNS.Identity(create_keys=True))
+                    deliv_dest.set_link_cost.assert_called_once_with(3.25)
+
+                    with mock.patch.object(r_def, "announce_propagation_node"):
+                        r_def.enable_propagation()
+                    prop_dest.set_link_cost.assert_called_once_with(0.0)
+
+                    # Override path
+                    deliv_dest2 = mock.MagicMock()
+                    deliv_dest2.hash = os.urandom(LXMessage.DESTINATION_LENGTH)
+                    prop_dest2 = mock.MagicMock()
+                    prop_dest2.hash = os.urandom(LXMessage.DESTINATION_LENGTH)
+                    ctrl_dest2 = mock.MagicMock()
+                    ctrl_dest2.hash = os.urandom(LXMessage.DESTINATION_LENGTH)
+                    mock_dest_cls.side_effect = [deliv_dest2, prop_dest2, ctrl_dest2]
+
+                    r_ovr.register_delivery_identity(RNS.Identity(create_keys=True))
+                    deliv_dest2.set_link_cost.assert_called_once_with(5.5)
+
+                    with mock.patch.object(r_ovr, "announce_propagation_node"):
+                        r_ovr.enable_propagation()
+                    prop_dest2.set_link_cost.assert_called_once_with(3.25)
+
+            # 2. Verify lxmd.apply_config() parses defaults, explicit overrides, and negative clamping
+            cfg_path = os.path.join(tmp, "lxmd_lc.cfg")
+            old_cfg = getattr(lxmd_mod, "lxmd_config", None)
+            old_active = getattr(lxmd_mod, "active_configuration", None)
+            old_ign = getattr(lxmd_mod, "ignoredpath", None)
+            old_allowed = getattr(lxmd_mod, "allowedpath", None)
+            try:
+                lxmd_mod.ignoredpath = os.path.join(tmp, "ignored")
+                lxmd_mod.allowedpath = os.path.join(tmp, "allowed")
+
+                # Omitted -> defaults (0.0 / 3.25)
+                with open(cfg_path, "w") as fh:
+                    fh.write("[lxmf]\n[propagation]\nenable_node = yes\n")
+                lxmd_mod.lxmd_config = ConfigObj(cfg_path)
+                lxmd_mod.apply_config()
+                self.assertEqual(lxmd_mod.active_configuration["propagation_link_cost"], 0.0)
+                self.assertEqual(lxmd_mod.active_configuration["delivery_link_cost"], 3.25)
+
+                # Explicit overrides
+                with open(cfg_path, "w") as fh:
+                    fh.write(
+                        "[lxmf]\n"
+                        "delivery_link_cost = 4.5\n"
+                        "[propagation]\n"
+                        "enable_node = yes\n"
+                        "propagation_link_cost = 3.25\n"
+                    )
+                lxmd_mod.lxmd_config = ConfigObj(cfg_path)
+                lxmd_mod.apply_config()
+                self.assertEqual(lxmd_mod.active_configuration["propagation_link_cost"], 3.25)
+                self.assertEqual(lxmd_mod.active_configuration["delivery_link_cost"], 4.5)
+
+                # Negative values clamped to 0.0
+                with open(cfg_path, "w") as fh:
+                    fh.write(
+                        "[lxmf]\n"
+                        "delivery_link_cost = -2.0\n"
+                        "[propagation]\n"
+                        "enable_node = yes\n"
+                        "propagation_link_cost = -3.25\n"
+                    )
+                lxmd_mod.lxmd_config = ConfigObj(cfg_path)
+                lxmd_mod.apply_config()
+                self.assertEqual(lxmd_mod.active_configuration["propagation_link_cost"], 0.0)
+                self.assertEqual(lxmd_mod.active_configuration["delivery_link_cost"], 0.0)
+            finally:
+                lxmd_mod.lxmd_config = old_cfg
+                lxmd_mod.active_configuration = old_active
+                lxmd_mod.ignoredpath = old_ign
+                lxmd_mod.allowedpath = old_allowed
+
 
 if __name__ == "__main__":
     unittest.main()
