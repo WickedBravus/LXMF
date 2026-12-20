@@ -437,26 +437,38 @@ class TestScalabilityPatches(unittest.TestCase):
                 self.assertTrue(router.is_local_interest(shared_dest))
 
     # ------------------------------------------------------------------
-    # 4. Progressive Backoff (30->120->360->720) + Throttle-Safe Liveness
+    # 4. Upstream Linear Backoff Preserved + Throttle-Safe Liveness (14b)
     # ------------------------------------------------------------------
-    def test_progressive_backoff_and_throttle_safe_inbound_liveness(self):
+    def test_linear_backoff_preserved_and_throttle_safe_inbound_liveness(self):
         with tempfile.TemporaryDirectory() as tmp:
             router = _make_stub_router(tmp)
+            router.request_path = mock.MagicMock(return_value=True)
             peer_id = RNS.Identity(create_keys=True)
             peer_hash = RNS.Destination.hash(peer_id, LXMF.APP_NAME, "propagation")
             peer = LXMPeer(router, peer_hash)
+            peer.propagation_stamp_cost = 16.0
+            peer.propagation_stamp_cost_flexibility = 3.0
+            peer.peering_cost = 18.0
+            peer.peering_key = [b"k" * 32, 18.0]
             router.peers[peer_hash] = peer
 
-            # Verify progressive steps 30 -> 120 -> 360 -> 720 -> 720 (explicit cap)
-            observed = []
-            for _ in range(6):
-                peer.sync_backoff = peer._next_backoff()
-                observed.append(peer.sync_backoff)
-            self.assertEqual(observed, [30, 120, 360, 720, 720, 720])
+            # Verify Patch 14a capped backoff helpers are removed and upstream linear step (12*60) is preserved
+            self.assertFalse(hasattr(LXMPeer, "SYNC_BACKOFF_STEPS"))
+            self.assertFalse(hasattr(LXMPeer, "_next_backoff"))
+            self.assertEqual(LXMPeer.SYNC_BACKOFF_STEP, 12 * 60)
+
+            # Two consecutive unanswered path requests advance backoff linearly (720 -> 1440, no 720s cap)
+            with mock.patch.object(RNS.Transport, "has_path", return_value=False), \
+                 mock.patch("time.sleep", return_value=None):
+                peer.sync()
+                self.assertEqual(peer.sync_backoff, LXMPeer.SYNC_BACKOFF_STEP)
+                peer.next_sync_attempt = time.time() - 1
+                peer.sync()
+                self.assertEqual(peer.sync_backoff, 2 * LXMPeer.SYNC_BACKOFF_STEP)
 
             # Inbound /offer resets sync_backoff > 0 failure backoff
             peer.alive = False
-            peer.next_sync_attempt = time.time() + 720
+            peer.next_sync_attempt = time.time() + 1440
             with mock.patch.object(LXStamper, "validate_peering_key", return_value=True):
                 router.offer_request(
                     LXMPeer.OFFER_REQUEST_PATH,
@@ -502,7 +514,6 @@ class TestScalabilityPatches(unittest.TestCase):
             restored = LXMPeer.from_bytes(raw, router)
             self.assertEqual(restored.destination_hash, dest_hash)
             self.assertEqual(restored.sync_backoff, 0)  # stock from_bytes does not persist transient backoff
-            self.assertEqual(restored._next_backoff(), 30)
 
             # 2. Verify local_interest_path is written atomically ONLY on membership mutation
             li_path = os.path.join(td, "local_interest")
@@ -606,7 +617,7 @@ class TestScalabilityPatches(unittest.TestCase):
     # ------------------------------------------------------------------
     # 6. Patch 18: Cold-boot static_peers deadlock fix
     #    - sync_peers() never skips static_peers when last_heard == 0 (or > MAX_UNREACHABLE)
-    #    - LXMPeer.sync() retries request_path() with progressive backoff when stamp costs unknown
+    #    - LXMPeer.sync() retries request_path() with upstream linear SYNC_BACKOFF_STEP when stamp costs unknown
     #    - Non-static peers > MAX_UNREACHABLE are still culled as before
     # ------------------------------------------------------------------
     def test_cold_boot_static_peer_deadlock_recovery_and_backoff(self):
@@ -632,26 +643,26 @@ class TestScalabilityPatches(unittest.TestCase):
             router.peers[stale_hash] = stale_peer
 
             # 1. Cold-boot static peer with 0 messages and last_heard == 0 -> sync_peers() MUST select it,
-            #    trigger request_path(), apply progressive backoff (30s), and NOT touch last_sync_attempt.
+            #    trigger request_path(), apply upstream linear backoff (720s), and NOT touch last_sync_attempt.
             t0 = time.time()
             router.sync_peers()
 
             self.assertNotIn(stale_hash, router.peers)
             self.assertIn(static_hash, router.peers)
             router.request_path.assert_called_once_with(static_hash)
-            self.assertEqual(static_peer.sync_backoff, 30)
-            self.assertGreaterEqual(static_peer.next_sync_attempt, t0 + 29)
+            self.assertEqual(static_peer.sync_backoff, LXMPeer.SYNC_BACKOFF_STEP)
+            self.assertGreaterEqual(static_peer.next_sync_attempt, t0 + LXMPeer.SYNC_BACKOFF_STEP - 1)
             self.assertEqual(static_peer.last_sync_attempt, 0)
 
             # 2. Immediate second sync_peers() tick while in backoff -> MUST NOT spam request_path()
             router.sync_peers()
             self.assertEqual(router.request_path.call_count, 1)
 
-            # 3. After backoff expires (still unresolved) -> retries request_path() and advances backoff to 120s
+            # 3. After backoff expires (still unresolved) -> retries request_path() and advances backoff linearly to 1440s
             static_peer.next_sync_attempt = time.time() - 1
             router.sync_peers()
             self.assertEqual(router.request_path.call_count, 2)
-            self.assertEqual(static_peer.sync_backoff, 120)
+            self.assertEqual(static_peer.sync_backoff, 2 * LXMPeer.SYNC_BACKOFF_STEP)
 
             # 4. Once Path Response / announce populates peering config via router.peer(),
             #    last_heard > 0, alive = True, backoff resets to 0, and 0 unhandled msgs triggers no further requests.
@@ -1036,6 +1047,67 @@ class TestScalabilityPatches(unittest.TestCase):
                 lxmd_mod.active_configuration = old_active
                 lxmd_mod.ignoredpath = old_ign
                 lxmd_mod.allowedpath = old_allowed
+
+    # ------------------------------------------------------------------
+    # 11. Zero-overhead opt-in guarantee: when filter_wan_inbound_by_local_interest=False,
+    #     zero disk I/O (~/.lxmd/local_interest) and zero extra rnsd IPC calls occur
+    # ------------------------------------------------------------------
+    def test_wan_filter_disabled_zero_disk_writes_and_zero_rnsd_ipc(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Pre-existing local_interest file must NOT be read when filter is disabled
+            existing_li = os.path.join(tmp, "existing_local_interest")
+            pre_dest = os.urandom(LXMessage.DESTINATION_LENGTH)
+            with open(existing_li, "wb") as fh:
+                fh.write(msgpack.packb({pre_dest: time.time()}))
+
+            router_with_existing = _make_stub_router(tmp, filter_wan=False, local_interest_path=existing_li)
+            self.assertEqual(len(router_with_existing.local_interest_destinations), 0)
+
+            # 2. Fresh path: delivery announce, propagation announce, and /get sync must perform
+            #    ZERO disk writes and ZERO rnsd IPC calls when filter_wan_inbound_by_local_interest=False
+            fresh_li = os.path.join(tmp, "fresh_local_interest")
+            router = _make_stub_router(tmp, filter_wan=False, local_interest_path=fresh_li)
+            router.pending_outbound = []
+            router.update_stamp_cost = lambda dh, sc: None
+            router.get_outbound_propagation_node = lambda: None
+
+            delivery_handler = LXMFDeliveryAnnounceHandler(router)
+            prop_handler = LXMFPropagationAnnounceHandler(router)
+
+            fake_rns = mock.MagicMock()
+            app_data = msgpack.packb([
+                False,
+                int(time.time()),
+                True,
+                256,
+                10240,
+                [16, 3, 18],
+                {LXMF.PN_META_IMPL_NAME: b"LXMF", LXMF.PN_META_VERSION: b"1.3.2"},
+            ])
+
+            with mock.patch.object(RNS.Reticulum, "get_instance", return_value=fake_rns) as mock_get_inst, \
+                 mock.patch.object(RNS.Transport, "hops_to", return_value=1):
+                # Delivery announce (direct + via handler)
+                d_hash = os.urandom(LXMessage.DESTINATION_LENGTH)
+                self.assertFalse(router.note_delivery_announce_interest(d_hash))
+                delivery_handler.received_announce(d_hash, None, None)
+
+                # Propagation announce (direct + via handler)
+                p_hash = os.urandom(LXMessage.DESTINATION_LENGTH)
+                self.assertFalse(router.note_propagation_announce_peer(p_hash))
+                prop_handler.received_announce(p_hash, None, app_data, b"pkt_off", False)
+
+                # Client /get request
+                client_id = RNS.Identity(create_keys=True)
+                res = router.message_get_request("/get", [None, None], b"req_off", client_id, time.time())
+                self.assertEqual(res, [])
+
+            mock_get_inst.assert_not_called()
+            fake_rns.get_next_hop_if_name.assert_not_called()
+            fake_rns.get_interface_stats.assert_not_called()
+            self.assertFalse(os.path.exists(fresh_li))
+            self.assertEqual(len(router.local_interest_destinations), 0)
+            self.assertEqual(len(router.local_propagation_peers), 0)
 
 
 if __name__ == "__main__":

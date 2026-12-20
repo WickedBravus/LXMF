@@ -651,6 +651,8 @@ class LXMRouter:
                 self.filtered_nonlocal_ids.pop(tid, None)
 
     def _load_local_interest(self):
+        if not self.filter_wan_inbound_by_local_interest:
+            return
         if not self.local_interest_path or not os.path.isfile(self.local_interest_path):
             return
         try:
@@ -801,6 +803,8 @@ class LXMRouter:
             return mode
 
     def note_propagation_announce_peer(self, destination_hash):
+        if not self.filter_wan_inbound_by_local_interest:
+            return False
         if not isinstance(destination_hash, (bytes, bytearray)):
             return False
         destination_hash = bytes(destination_hash)
@@ -846,6 +850,8 @@ class LXMRouter:
         return False
 
     def note_delivery_announce_interest(self, destination_hash):
+        if not self.filter_wan_inbound_by_local_interest:
+            return False
         hops = RNS.Transport.hops_to(destination_hash)
         if hops is None or hops > 2:
             return False
@@ -2016,7 +2022,8 @@ class LXMRouter:
         elif not self.identity_allowed(remote_identity): return LXMPeer.ERROR_NO_ACCESS
         else:
             try:
-                self.register_local_interest(RNS.Destination.hash(remote_identity, APP_NAME, "delivery"))
+                if self.filter_wan_inbound_by_local_interest:
+                    self.register_local_interest(RNS.Destination.hash(remote_identity, APP_NAME, "delivery"))
                 remote_destination = RNS.Destination(remote_identity, RNS.Destination.OUT, RNS.Destination.SINGLE, APP_NAME, "delivery")
 
                 # If both want and have fields are empty, send a list of

@@ -1,38 +1,40 @@
 # LXMF 1.3.2 Fork Technical Audit & Patch Notes
 
 **Upstream Base:** `markqvist/LXMF` `v1.3.2` (`15ca16fc37e7992cbc6c18cc936479befebad91c`)  
-**Patched Fork:** `WickedBravus/LXMF` `master` (`eb1e882314521d1fa41dc9f41f7d251328df6983`)  
+**Patched Fork:** `WickedBravus/LXMF` `master`  
 **Wire Compatibility:** 100% protocol-compatible with stock LXMF 1.3.2 and stock Reticulum (`RNS`); zero new dependencies; zero `RNS` fork.
 
 ---
 
 ## Executive Summary
 
-During 24/7 multi-node field operation of LXMF 1.3.2 Propagation Nodes on constrained ARM hardware (Raspberry Pi CM3 and Raspberry Pi 4 gateways deployed across Location A and Location B, peered statically and via `autopeer = yes` over LoRa and public TCP hubs such as `rmap.world:4242`), live `lxmd` logs, `lxmd --peers` snapshots, and source audits uncovered:
+During 24/7 multi-node field operation of LXMF 1.3.2 Propagation Nodes on constrained ARM hardware (Raspberry Pi CM3 and Raspberry Pi 4 gateways deployed across Location A and Location B, peered statically and via `autopeer = yes` / `from_static_only = no` over LoRa and public TCP hubs such as `rmap.world:4242`), live `lxmd` logs, `lxmd --peers` snapshots, and source audits uncovered:
 
 - **Batch 1 (`1a5f238`, `2d380b3`, `3702d18`):** 9 core bugs in upstream LXMF 1.3.2 plus 1 operational `SIGHUP` re-announce handler.
-- **Batch 2 (`4a2fa1e`, `46b904c`, `458c506`, `eb1e882`):** 8 scalability, WAN-hardening, signal-safety & static-peer reliability patches targeting `tmpfs` 4 KB page amplification, CM3/Pi 4 stamp-validation CPU exhaustion, unsolicited WAN propagation floods from public hubs (`rmap.world`), and runaway linear peer sync backoff.
+- **Batch 2 (`4a2fa1e`, `46b904c`, `458c506`, `eb1e882`, `e6123bd`, `HEAD`):** Core peer liveness (`#14b`) & cold-boot `static_peers` deadlock (`#18`) fixes, lock-free `SIGHUP` signal safety (`#16`), interim `RNS 1.6.2` public-testnet link-cost mitigation (`#20`), and **`OPTIONAL — FOR LOW-RESOURCE DEVICES (e.g., Raspberry Pi)`** WAN survival patches (`#11`, `#12`, `#13`, `#15`, `#17`, `#19`) targeting `tmpfs` 4 KB page amplification, CM3/Pi 4 stamp-validation CPU exhaustion, and unsolicited WAN propagation floods from public hubs (`rmap.world`) while keeping `autopeer = yes` and `from_static_only = no`.
 
-| # | Batch | Category | Summary | File(s) | Commit |
-|---|---|---|---|---|---|
-| **1** | 1 | Concurrency / Accounting | Reference-count concurrent PN stamp validation jobs instead of overwriting a single timestamp | `LXMF/LXMRouter.py` | `1a5f238` |
-| **2** | 1 | Rate Limiting / DoS Guard | Record accept-all offers (`return True`) in `accepted_offer_links` so `max_inbound_syncs` is enforced | `LXMF/LXMRouter.py` | `1a5f238` |
-| **3** | 1 | Access Control | Enforce `from_static_only` before throttle/busy checks so non-static peers receive `ERROR_NO_ACCESS` | `LXMF/LXMRouter.py` | `1a5f238` |
-| **4** | 1 | State Machine / Link Leak | Tear down `self.link`, reset `self.state = IDLE`, and handle all error codes in `offer_response()` | `LXMF/LXMPeer.py` | `1a5f238` |
-| **5** | 1 | Peer Liveness / CLI UX | Update `last_sync_attempt` only when a sync actually starts; clear backoff on manual `lxmd --sync` | `LXMF/LXMPeer.py`, `LXMF/LXMRouter.py` | `1a5f238` |
-| **6** | 1 | Crash Fix | Add missing `return` after aborting in `resource_concluded()` when transfer list is `None` | `LXMF/LXMPeer.py` | `1a5f238` |
-| **7** | 1 | Input Validation | Fix boolean logic bugs (`and` vs `or`, `type(data[0] == float)`) in inbound msgpack payload checks | `LXMF/LXMRouter.py` | `1a5f238` |
-| **8** | 1 | Memory Leak | Evict inactive inbound link IDs from `validated_peer_links` during `clean_links()` | `LXMF/LXMRouter.py` | `1a5f238` |
-| **9** | 1 | Cold-Boot Sync Deadlock | Fix `self.destination == None` deadlock after identity recall + `peer in self.static_peers` type mismatch | `LXMF/LXMPeer.py`, `LXMF/LXMRouter.py` | `2d380b3` |
-| **10** | 1 | Operational Feature | Thread-safe POSIX `SIGHUP` handler in `lxmd` for zero-downtime delivery + propagation re-announce | `LXMF/Utilities/lxmd.py` | `3702d18` |
-| **11** | 2 | Storage / `tmpfs` Quota | Track physical allocated bytes (`st_blocks * 512`) in `entry[7]` while keeping logical wire bytes in `entry[3]` | `LXMF/LXMRouter.py` | `4a2fa1e` |
-| **12** | 2 | Stamp CPU DoS / LRUs | Split bounded `OrderedDict` LRUs (`invalid_stamp_ids`, `filtered_nonlocal_ids`) + single-pool 64-chunk early-abort validation | `LXMF/LXStamper.py`, `LXMF/LXMRouter.py` | `4a2fa1e` |
-| **13** | 2 | WAN Local-Interest Filter | Opt-in interface-aware WAN drop-before-stamp filter + atomic `0600` `~/.lxmd/local_interest` persistence | `LXMF/LXMRouter.py`, `LXMF/Handlers.py`, `LXMF/Utilities/lxmd.py` | `4a2fa1e` |
-| **14** | 2 | Backoff & Liveness | Capped progressive sync backoff (`30 / 120 / 360 / 720s`) + throttle-safe inbound peer liveness refresh | `LXMF/LXMPeer.py`, `LXMF/LXMRouter.py` | `4a2fa1e` |
-| **15** | 2 | WAN Filter Hardening | Fail closed in `_is_boundary_peer()` when `if_name` or `mode` is unknown; explicitly exempt `LocalInterface[` / `Shared Instance[` | `LXMF/LXMRouter.py` | `46b904c` |
-| **16** | 2 | Signal Safety (`SIGHUP`) | Replace `threading.Event` with lock-free boolean `reannounce_requested` in `_handle_sighup` / main loop | `LXMF/Utilities/lxmd.py` | `458c506` |
-| **17** | 2 | Static Peer WAN Sync | Exempt pinned `static_peers` from `filter_wan_inbound_by_local_interest` and `filtered_nonlocal_ids` `/offer` skip | `LXMF/LXMRouter.py` | `eb1e882` |
-| **18** | 2 | Static Peer Cold-Boot | Never skip `static_peers` on `MAX_UNREACHABLE`/`last_heard == 0` in `sync_peers()`; retry `request_path()` with backoff when stamp costs are unknown | `LXMF/LXMRouter.py`, `LXMF/LXMPeer.py` | `eb1e882` |
+| # | Scope | Batch | Category | Summary | File(s) | Commit |
+|---|---|---|---|---|---|---|
+| **1** | **Core Bug Fix** | 1 | Concurrency / Accounting | Reference-count concurrent PN stamp validation jobs instead of overwriting a single timestamp | `LXMF/LXMRouter.py` | `1a5f238` |
+| **2** | **Core Bug Fix** | 1 | Rate Limiting / DoS Guard | Record accept-all offers (`return True`) in `accepted_offer_links` so `max_inbound_syncs` is enforced | `LXMF/LXMRouter.py` | `1a5f238` |
+| **3** | **Core Bug Fix** | 1 | Access Control | Enforce `from_static_only` before throttle/busy checks so non-static peers receive `ERROR_NO_ACCESS` | `LXMF/LXMRouter.py` | `1a5f238` |
+| **4** | **Core Bug Fix** | 1 | State Machine / Link Leak | Tear down `self.link`, reset `self.state = IDLE`, and handle all error codes in `offer_response()` | `LXMF/LXMPeer.py` | `1a5f238` |
+| **5** | **Core Bug Fix** | 1 | Peer Liveness / CLI UX | Update `last_sync_attempt` only when a sync actually starts; clear backoff on manual `lxmd --sync` | `LXMF/LXMPeer.py`, `LXMF/LXMRouter.py` | `1a5f238` |
+| **6** | **Core Bug Fix** | 1 | Crash Fix | Add missing `return` after aborting in `resource_concluded()` when transfer list is `None` | `LXMF/LXMPeer.py` | `1a5f238` |
+| **7** | **Core Bug Fix** | 1 | Input Validation | Fix boolean logic bugs (`and` vs `or`, `type(data[0] == float)`) in inbound msgpack payload checks | `LXMF/LXMRouter.py` | `1a5f238` |
+| **8** | **Core Bug Fix** | 1 | Memory Leak | Evict inactive inbound link IDs from `validated_peer_links` during `clean_links()` | `LXMF/LXMRouter.py` | `1a5f238` |
+| **9** | **Core Bug Fix** | 1 | Cold-Boot Sync Deadlock | Fix `self.destination == None` deadlock after identity recall + `peer in self.static_peers` type mismatch | `LXMF/LXMPeer.py`, `LXMF/LXMRouter.py` | `2d380b3` |
+| **10** | Operational | 1 | Operational Feature | POSIX `SIGHUP` handler in `lxmd` for zero-downtime delivery + propagation re-announce | `LXMF/Utilities/lxmd.py` | `3702d18` |
+| **11** | **`OPTIONAL — FOR LOW-RESOURCE DEVICES (e.g., Raspberry Pi)`** | 2 | Storage / `tmpfs` Quota | Track physical allocated bytes (`st_blocks * 512`) in `entry[7]` while keeping logical wire bytes in `entry[3]` | `LXMF/LXMRouter.py` | `4a2fa1e` |
+| **12** | **`OPTIONAL — FOR LOW-RESOURCE DEVICES (e.g., Raspberry Pi)`** | 2 | Stamp CPU DoS / LRUs | Split bounded `OrderedDict` LRUs (`invalid_stamp_ids`, `filtered_nonlocal_ids`) + single-pool 64-chunk early-abort validation | `LXMF/LXStamper.py`, `LXMF/LXMRouter.py` | `4a2fa1e` |
+| **13** | **`OPTIONAL — FOR LOW-RESOURCE DEVICES (e.g., Raspberry Pi)`** | 2 | WAN Local-Interest Filter | Opt-in interface-aware WAN drop-before-stamp filter + atomic `0600` `~/.lxmd/local_interest` persistence | `LXMF/LXMRouter.py`, `LXMF/Handlers.py`, `LXMF/Utilities/lxmd.py` | `4a2fa1e` |
+| **14b** | **Core Bug Fix** | 2 | Peer Liveness | Throttle-safe inbound peer liveness refresh on authenticated `/offer` and clean resource completion (upstream linear `SYNC_BACKOFF_STEP = 12*60` preserved) | `LXMF/LXMRouter.py` | `4a2fa1e` |
+| **15** | **`OPTIONAL — FOR LOW-RESOURCE DEVICES (e.g., Raspberry Pi)`** | 2 | WAN Filter Hardening | Fail closed in `_is_boundary_peer()` when `if_name` or `mode` is unknown; explicitly exempt `LocalInterface[` / `Shared Instance[` | `LXMF/LXMRouter.py` | `46b904c` |
+| **16** | Operational | 2 | Signal Safety (`SIGHUP`) | Replace `threading.Event` with lock-free boolean `reannounce_requested` in `_handle_sighup` / main loop | `LXMF/Utilities/lxmd.py` | `458c506` |
+| **17** | **`OPTIONAL — FOR LOW-RESOURCE DEVICES (e.g., Raspberry Pi)`** | 2 | Static Peer WAN Sync | Exempt pinned `static_peers` from `filter_wan_inbound_by_local_interest` and `filtered_nonlocal_ids` `/offer` skip | `LXMF/LXMRouter.py` | `eb1e882` |
+| **18** | **Core Bug Fix** | 2 | Static Peer Cold-Boot | Never skip `static_peers` on `MAX_UNREACHABLE`/`last_heard == 0` in `sync_peers()`; retry `request_path()` with upstream linear `SYNC_BACKOFF_STEP` when stamp costs are unknown | `LXMF/LXMRouter.py`, `LXMF/LXMPeer.py` | `eb1e882` |
+| **19** | **`OPTIONAL — FOR LOW-RESOURCE DEVICES (e.g., Raspberry Pi)`** | 2 | Grid-Down & Filter Tuning | Grid-down WAN-offline bypass (`#15a`), bounded 512-entry `local_propagation_peers` LRU (`#15b`), 180d `local_interest` TTL & filter config keys | `LXMF/LXMRouter.py`, `LXMF/Handlers.py`, `LXMF/Utilities/lxmd.py` | `e6123bd` |
+| **20** | Interim RNS 1.6.2 Mitigation | 2 | Link-Cost Config | Default `PROPAGATION_LINK_COST = 0.0` (until `markqvist/Reticulum` patches `1.6.2` transit path-poisoning) + configurable link costs | `LXMF/LXMRouter.py`, `LXMF/Utilities/lxmd.py` | `HEAD` |
 
 ---
 
@@ -198,9 +200,9 @@ Registered a `signal.SIGHUP` handler that originally called `reannounce_event.se
 
 ---
 
-## Batch 2 — Public-Testnet (`rmap.world`) Scalability & Survival Patches
+## Batch 2 — Core Liveness/Static-Peer Fixes & `OPTIONAL — FOR LOW-RESOURCE DEVICES (e.g., Raspberry Pi)` WAN Survival Patches
 
-### Patch 11 — Physical Block Storage Accounting (`st_blocks * 512`) Without Breaking Wire Limits (`LXMRouter.py`)
+### Patch 11 — Physical Block Storage Accounting (`st_blocks * 512`) Without Breaking Wire Limits (`LXMRouter.py`) — `OPTIONAL — FOR LOW-RESOURCE DEVICES (e.g., Raspberry Pi)`
 **Commit:** `4a2fa1e`  
 **Locations:** `LXMRouter._allocated_file_bytes()`, `_entry_allocated_size()`, `enable_propagation()`, `lxmf_propagation()`, `message_storage_size()`, `clean_message_store()`, `get_weight()`
 
@@ -214,7 +216,7 @@ RAM-backed propagation vaults (`/run/lxmd-vault` on Linux `tmpfs`) allocate spac
 
 ---
 
-### Patch 12 — CM3-Safe Split Bounded LRUs & Chunked Invalid-Stamp Early Abort (`LXStamper.py`, `LXMRouter.py`)
+### Patch 12 — CM3-Safe Split Bounded LRUs & Chunked Invalid-Stamp Early Abort (`LXStamper.py`, `LXMRouter.py`) — `OPTIONAL — FOR LOW-RESOURCE DEVICES (e.g., Raspberry Pi)`
 **Commit:** `4a2fa1e`  
 **Locations:** `LXStamper.validate_pn_stamps*()`, `LXMRouter.__init__()`, `offer_request()`, `propagation_resource_concluded()`
 
@@ -233,7 +235,7 @@ On constrained ARM nodes (CM3 / Pi 4), peers repeatedly re-offered transient IDs
 
 ---
 
-### Patch 13 — Opt-In Interface-Aware WAN Drop-Before-Stamp Local-Interest Filter (`LXMRouter.py`, `Handlers.py`, `LXMF/Utilities/lxmd.py`)
+### Patch 13 — Opt-In Interface-Aware WAN Drop-Before-Stamp Local-Interest Filter (`LXMRouter.py`, `Handlers.py`, `LXMF/Utilities/lxmd.py`) — `OPTIONAL — FOR LOW-RESOURCE DEVICES (e.g., Raspberry Pi)`
 **Commit:** `4a2fa1e`  
 **Locations:** `LXMRouter` (`register_local_interest`, `is_local_interest`, `_is_boundary_peer`, `note_delivery_announce_interest`, `message_get_request`, `propagation_resource_concluded`), `LXMFDeliveryAnnounceHandler.received_announce()`, `lxmd.py`
 
@@ -241,7 +243,7 @@ On constrained ARM nodes (CM3 / Pi 4), peers repeatedly re-offered transient IDs
 Edge LoRa gateways connected to public hubs (`rmap.world:4242` over a `MODE_BOUNDARY` `TCPClientInterface`) received tens of thousands of unrelated global propagation messages per day. Validating stamps and storing those messages wasted CPU, filled `tmpfs` vaults, and evicted local RF/LAN messages — while `from_static_only = yes` would break local `autopeer = yes` mesh discovery.
 
 #### Exact Change
-- Added opt-in `filter_wan_inbound_by_local_interest` (default `False` in `LXMRouter` and `lxmd`; enabled via `filter_wan_inbound_by_local_interest = yes` under `[propagation]`).
+- Added opt-in `filter_wan_inbound_by_local_interest` (default `False` in `LXMRouter` and `lxmd`; enabled via `filter_wan_inbound_by_local_interest = yes` under `[propagation]`). When disabled (default), `_load_local_interest()`, `note_delivery_announce_interest()`, `note_propagation_announce_peer()`, and `message_get_request()` short-circuit immediately — performing **zero disk writes and zero extra `rnsd` IPC calls** for 100% stock upstream behavior.
 - Wired persistent local-interest storage at `<configdir>/local_interest` (`0600` atomic write via temp file + `os.replace`, 30-day rolling TTL, cap `4,096`, written **only** on membership mutation — never on TTL-only refreshes).
 - Three local-interest sources:
   1. Permanent: `self.prioritised_list` and `self.delivery_destinations`.
@@ -255,24 +257,23 @@ Edge LoRa gateways connected to public hubs (`rmap.world:4242` over a `MODE_BOUN
 
 ---
 
-### Patch 14 — Progressive Sync Backoff (720s Cap) & Throttle-Safe Inbound Liveness (`LXMPeer.py`, `LXMRouter.py`)
-**Commit:** `4a2fa1e`  
-**Locations:** `LXMPeer.SYNC_BACKOFF_STEPS`, `LXMPeer._next_backoff()`, `LXMPeer.sync()`, `LXMRouter._mark_peer_inbound_liveness()`, `offer_request()`, `propagation_resource_concluded()`
+### Patch 14b — Throttle-Safe Inbound Peer Liveness (`LXMRouter.py`)
+**Commit:** `4a2fa1e` *(earlier capped backoff experiment `14a` removed to preserve upstream RF/LoRa linear `SYNC_BACKOFF_STEP = 12*60`)*  
+**Locations:** `LXMRouter._mark_peer_inbound_liveness()`, `offer_request()`, `propagation_resource_concluded()`
 
 #### Root Cause
-1. Stock `LXMPeer.sync()` incremented `self.sync_backoff += LXMPeer.SYNC_BACKOFF_STEP` (`720s` per failed attempt with no cap: 12m → 24m → 36m → 48m → multi-hour stalls after brief WAN outages).
-2. Receiving a valid inbound `/offer` or clean propagation sync from a peer proved bidirectional reachability, yet never cleared stale outbound `sync_backoff`.
+Receiving an authenticated inbound `/offer` or clean propagation sync from a peer proved bidirectional reachability, yet stock `1.3.2` never refreshed `peer.alive` / `peer.last_heard` or cleared stale outbound `sync_backoff` until the next periodic announce.
 
 #### Exact Change
-- Added `SYNC_BACKOFF_STEPS = (30, 120, 360, 720)` and `_next_backoff()` on `LXMPeer`, applied at both backoff sites in `LXMPeer.sync()` (explicit 720s cap; zero new instance attributes or changes to `to_bytes()` / `from_bytes()`).
 - Added `_mark_peer_inbound_liveness(remote_hash)` called on accepted `/offer` and clean peer resource completion (`peering_key_valid and invalid_message_count == 0`, including when 100% filtered as non-local):
   - Updates `peer.alive = True` and `peer.last_heard = time.time()`.
   - Resets `peer.sync_backoff = 0` and `peer.next_sync_attempt = 0` **only** when `peer.sync_backoff > 0`, strictly preserving any active remote `ERROR_THROTTLED` backoff window (where `next_sync_attempt > now` and `sync_backoff == 0`).
+- Upstream linear `LXMPeer.SYNC_BACKOFF_STEP = 12*60` is kept unmodified so offline LoRa/SX1302 or static peers back off cleanly without repeated 12-minute RF polling.
 
 
 ---
 
-### Patch 15 — Fail-Closed `_is_boundary_peer()` for Unknown-Path Unpeered WAN Syncs (`LXMRouter.py`)
+### Patch 15 — Fail-Closed `_is_boundary_peer()` for Unknown-Path Unpeered WAN Syncs (`LXMRouter.py`) — `OPTIONAL — FOR LOW-RESOURCE DEVICES (e.g., Raspberry Pi)`
 
 **Commit:** `46b904c`  
 **Location:** `LXMRouter._is_boundary_peer()` (`LXMF/LXMRouter.py:773–782`)
@@ -301,7 +302,7 @@ Patch 10 (`3702d18`) signaled `SIGHUP` re-announces by calling `reannounce_event
 
 ---
 
-### Patch 17 — Exempt Pinned `static_peers` from WAN `local_interest` Filter (`LXMRouter.py`)
+### Patch 17 — Exempt Pinned `static_peers` from WAN `local_interest` Filter (`LXMRouter.py`) — `OPTIONAL — FOR LOW-RESOURCE DEVICES (e.g., Raspberry Pi)`
 
 **Commit:** `eb1e882`  
 **Locations:** `LXMRouter.offer_request()` and `LXMRouter.propagation_resource_concluded()` (`LXMF/LXMRouter.py`)
@@ -329,11 +330,11 @@ When `lxmd` started with `static_peers` whose identities were not yet cached in 
 #### Exact Change
 - Updated `LXMRouter.sync_peers()` so the `MAX_UNREACHABLE` culling check applies only to `peer_id not in self.static_peers`, ensuring pinned static peers always remain eligible for sync recovery.
 - Added `needs_initial_discovery` for cold-boot static peers (`peer_id in self.static_peers and peer.last_heard == 0` with missing stamp/peering costs) so they enter `unresponsive_peers` when backoff expires even when `unhandled_messages` is empty.
-- Inside `LXMPeer.sync()`'s `elif not stamp_costs_known:` branch, for `self.destination_hash in self.router.static_peers`, call `self.router.request_path(self.destination_hash)` (inheriting `LXMRouter`'s slow-interface debounce) and advance capped progressive backoff (`self.sync_backoff = self._next_backoff()`, `30 → 120 → 360 → 720s`) without mutating `self.last_sync_attempt` (preserving Bug 5a) or blocking the jobloop. Once a Path Response or announce arrives, `LXMRouter.peer()` populates costs/identity and resets backoff to `0`.
+- Inside `LXMPeer.sync()`'s `elif not stamp_costs_known:` branch, for `self.destination_hash in self.router.static_peers`, call `self.router.request_path(self.destination_hash)` (inheriting `LXMRouter`'s slow-interface debounce) and advance upstream RF-safe linear backoff (`self.sync_backoff += LXMPeer.SYNC_BACKOFF_STEP`) without mutating `self.last_sync_attempt` (preserving Bug 5a) or blocking the jobloop. Once a Path Response or announce arrives, `LXMRouter.peer()` populates costs/identity and resets backoff to `0`.
 
 ---
 
-### Patch 19 — Grid-Down WAN-Offline Bypass, Local Propagation Peer LRU & WAN Filter Config Keys (`LXMRouter.py`, `Handlers.py`, `lxmd.py`)
+### Patch 19 — Grid-Down WAN-Offline Bypass, Local Propagation Peer LRU & WAN Filter Config Keys (`LXMRouter.py`, `Handlers.py`, `lxmd.py`) — `OPTIONAL — FOR LOW-RESOURCE DEVICES (e.g., Raspberry Pi)`
 
 **Locations:** `LXMRouter.__init__()`, `_refresh_interface_mode_cache_unlocked()`, `_has_online_boundary_interface_cached()`, `note_propagation_announce_peer()`, `_is_boundary_peer()`, `offer_request()`, `propagation_resource_concluded()` (`LXMF/LXMRouter.py`), `LXMFPropagationAnnounceHandler.received_announce()` (`LXMF/Handlers.py`), `apply_config()` & `DEFAULT_CONFIG` (`LXMF/Utilities/lxmd.py`)
 
@@ -374,26 +375,27 @@ Because edge operators cannot force public third-party hubs to upgrade `RNS` imm
 
 ## Automated Verification (`tests/test_scalability_patches.py`)
 
-Thirteen unit tests run directly against real `RNS 1.6.2` (`python3 -m unittest discover -s tests -v`):
+Fourteen unit tests run directly against real `RNS 1.6.2` (`python3 -m unittest discover -s tests -v`):
 1. Physical block accounting (`entry[7]`) vs logical wire byte size (`entry[3]` / `get_size()`).
 2. Invalid-stamp LRU O(1) `/offer` skipping & sequential 10-consecutive-invalid abort.
 3. Single-pool 64-item chunked early abort excluding the unvalidated tail from `invalid_stamp_ids`.
 4. WAN `MODE_BOUNDARY` drop-before-stamp filter, zero false throttling, `filtered_nonlocal_ids` eviction on new local destination, and `local_interest` persistence reload.
 5. Source 3 delivery-announce `hops <= 2` pre-check before RPC and fail-closed behavior on `MODE_BOUNDARY` / `"None"` / RPC errors.
-6. Progressive backoff sequence (`30 → 120 → 360 → 720 → 720`) and throttle-safe `_mark_peer_inbound_liveness()`.
+6. Upstream linear `SYNC_BACKOFF_STEP = 12*60` preserved (no 720s cap) and throttle-safe `_mark_peer_inbound_liveness()` (Patch 14b).
 7. `LXMPeer.to_bytes()` / `from_bytes()` schema compatibility and `local_interest_path` atomic `0600` write firing strictly on membership mutation.
-8. Patch 17: pinned `static_peers` exempted from WAN `local_interest` drop and `filtered_nonlocal_ids` `/offer` skip while non-static WAN peers remain filtered.
-9. Patch 18: cold-boot `static_peers` (`last_heard == 0`) and >`MAX_UNREACHABLE` static peers never skipped by `sync_peers()`, periodic `request_path()` retry with progressive backoff (`30s → 120s`), non-static stale peer culling preserved, and clean reset after `router.peer()`.
-10. Patch 19 (`#15a`): grid-down WAN-offline bypass on cold boot, `TCPServerInterface`/`BackboneInterface` `clients == 0` vs `clients > 0` handling, and `rnsd` IPC failure preserving fail-closed state.
-11. Patch 19 (`#15b`): bounded 512-entry `local_propagation_peers` LRU (`announce → path cull → boundary override eviction` + cap enforcement).
-12. Patch 19 config keys: `local_interest_ttl_days` (180d default + custom override), `filter_wan_exempt_static_peers=no` (both resource and `/offer` stages), `filter_wan_fail_closed=no`, and `lxmd.apply_config()` parsing.
+8. Patch 17 (`OPTIONAL — FOR LOW-RESOURCE DEVICES`): pinned `static_peers` exempted from WAN `local_interest` drop and `filtered_nonlocal_ids` `/offer` skip while non-static WAN peers remain filtered.
+9. Patch 18: cold-boot `static_peers` (`last_heard == 0`) and >`MAX_UNREACHABLE` static peers never skipped by `sync_peers()`, periodic `request_path()` retry with upstream linear backoff (`720s → 1440s`), non-static stale peer culling preserved, and clean reset after `router.peer()`.
+10. Patch 19 (`#15a`, `OPTIONAL — FOR LOW-RESOURCE DEVICES`): grid-down WAN-offline bypass on cold boot, `TCPServerInterface`/`BackboneInterface` `clients == 0` vs `clients > 0` handling, and `rnsd` IPC failure preserving fail-closed state.
+11. Patch 19 (`#15b`, `OPTIONAL — FOR LOW-RESOURCE DEVICES`): bounded 512-entry `local_propagation_peers` LRU (`announce → path cull → boundary override eviction` + cap enforcement).
+12. Patch 19 config keys (`OPTIONAL — FOR LOW-RESOURCE DEVICES`): `local_interest_ttl_days` (180d default + custom override), `filter_wan_exempt_static_peers=no` (both resource and `/offer` stages), `filter_wan_fail_closed=no`, and `lxmd.apply_config()` parsing.
 13. Patch 20 link-cost configurability: `PROPAGATION_LINK_COST == 0.0`, `DELIVERY_LINK_COST == 3.25`, `LXMRouter` kwargs + negative clamping + `set_link_cost()` application, and `lxmd.apply_config()` defaults/overrides/clamping (plus live `RNS.Identity.recall_link_cost()` verification).
+14. Zero-overhead opt-in guarantee: with `filter_wan_inbound_by_local_interest=False`, `_load_local_interest()`, `note_delivery_announce_interest()`, `note_propagation_announce_peer()`, and `message_get_request()` perform zero disk writes (`~/.lxmd/local_interest`) and zero extra `rnsd` IPC calls.
 
 ---
 
 ## Upstream Suitability Notes
 
-- **Bugs #1–#9** (`1a5f238`, `2d380b3`) are pure defect fixes (deadlocks, crashes, memory leaks, access-control/accounting bugs) and are clean candidates for upstream PRs to `markqvist/LXMF`.
-- **Feature #10** (`3702d18`) is completely inert unless an operator or `systemd` unit sends `SIGHUP`.
-- **Scalability & Hardening Patches #11–#19** are 100% wire-compatible with upstream `LXMF 1.3.2`, keep `filter_wan_inbound_by_local_interest` disabled by default, and require zero `RNS` modifications.
-- **Patch #20** (`propagation_link_cost = 0.0` default + config keys) is an intentional interim edge mitigation for nodes operating on unpatched `RNS 1.6.2` public testnets; operators on private patched hubs can set `propagation_link_cost = 3.25` in `~/.lxmd/config`, and the default should revert to `3.25` once upstream `markqvist/Reticulum` patches `1.6.2`.
+- **Core Bug Fixes (`#1–#9`, `#14b`, `#18`):** Pure defect fixes (deadlocks, crashes, memory leaks, access-control/accounting bugs, inbound liveness, cold-boot `static_peers` recovery) and clean candidates for upstream PRs to `markqvist/LXMF`.
+- **Operational (`#10`, `#16`):** Completely inert unless an operator or `systemd` unit sends `SIGHUP`.
+- **`OPTIONAL — FOR LOW-RESOURCE DEVICES (e.g., Raspberry Pi)` (`#11`, `#12`, `#13`, `#15`, `#17`, `#19`):** Specifically designed for constrained ARM gateways surviving high-volume public testnets while keeping `autopeer = yes` and `from_static_only = no`; 100% wire-compatible with upstream `LXMF 1.3.2`, keep `filter_wan_inbound_by_local_interest` disabled by default (with **zero disk writes and zero extra `rnsd` IPC** when off), and require zero `RNS` modifications.
+- **Interim Mitigation (`#20`):** `propagation_link_cost = 0.0` default + config keys is an intentional interim edge mitigation for nodes operating on unpatched `RNS 1.6.2` public testnets; operators on private patched hubs can set `propagation_link_cost = 3.25` in `~/.lxmd/config`, and the default should revert to `3.25` once upstream `markqvist/Reticulum` patches `1.6.2`.
