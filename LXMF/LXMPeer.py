@@ -42,7 +42,8 @@ class LXMPeer:
     # link fails to establish, add this
     # amount off time to wait before the
     # next sync is attempted.
-    SYNC_BACKOFF_STEP = 12*60
+    SYNC_BACKOFF_STEP    = 12*60
+    MAX_IDENTIFY_RETRIES = 2
 
     # How long to wait for an answer to
     # peer path requests before deferring
@@ -214,6 +215,7 @@ class LXMPeer:
         self.state = LXMPeer.IDLE
 
         self.last_offer = []
+        self._identify_retries = 0
         
         self.router = router
         self.destination_hash = destination_hash
@@ -408,7 +410,9 @@ class LXMPeer:
     def request_failed(self, request_receipt):
         RNS.log(f"Sync request to peer {self.destination} failed", RNS.LOG_DEBUG)
         if self.link != None: self.link.teardown()
+        self.link  = None
         self.state = LXMPeer.IDLE
+        self.next_sync_attempt = time.time() + LXMPeer.SYNC_BACKOFF_STEP
 
     def offer_response(self, request_receipt):
         try:
@@ -419,12 +423,20 @@ class LXMPeer:
             wanted_message_ids = []
 
             if response == LXMPeer.ERROR_NO_IDENTITY:
-                if self.link != None:
+                if self.link != None and self._identify_retries < LXMPeer.MAX_IDENTIFY_RETRIES:
+                    self._identify_retries += 1
                     RNS.log("Remote peer indicated that no identification was received, retrying...", RNS.LOG_VERBOSE)
                     self.link.identify(self.router.identity)
                     self.state = LXMPeer.LINK_READY
                     self.sync()
                     return
+                RNS.log(f"Peer {self} rejected sync offer with ERROR_NO_IDENTITY after {self._identify_retries} retries, backing off for {RNS.prettytime(LXMPeer.SYNC_BACKOFF_STEP)}", RNS.LOG_WARNING)
+                if self.link != None: self.link.teardown()
+                self.link  = None
+                self.state = LXMPeer.IDLE
+                self._identify_retries = 0
+                self.next_sync_attempt = time.time() + LXMPeer.SYNC_BACKOFF_STEP
+                return
 
             elif response == LXMPeer.ERROR_NO_ACCESS:
                 RNS.log("Remote indicated that access was denied, breaking peering", RNS.LOG_VERBOSE)
@@ -449,6 +461,7 @@ class LXMPeer:
                 if self.link != None: self.link.teardown()
                 self.link  = None
                 self.state = LXMPeer.IDLE
+                self.next_sync_attempt = time.time() + LXMPeer.SYNC_BACKOFF_STEP
                 return
 
             elif response == LXMPeer.ERROR_INVALID_DATA or response == LXMPeer.ERROR_INVALID_STAMP:
@@ -456,6 +469,7 @@ class LXMPeer:
                 if self.link != None: self.link.teardown()
                 self.link  = None
                 self.state = LXMPeer.IDLE
+                self.next_sync_attempt = time.time() + LXMPeer.SYNC_BACKOFF_STEP
                 return
 
             elif response is False:
@@ -489,6 +503,7 @@ class LXMPeer:
                 if self.link != None: self.link.teardown()
                 self.link  = None
                 self.state = LXMPeer.IDLE
+                self.next_sync_attempt = time.time() + LXMPeer.SYNC_BACKOFF_STEP
                 return
 
             if len(wanted_messages) > 0:
@@ -528,6 +543,7 @@ class LXMPeer:
 
             self.link = None
             self.state = LXMPeer.IDLE
+            self.next_sync_attempt = time.time() + LXMPeer.SYNC_BACKOFF_STEP
 
     def resource_concluded(self, resource):
         if resource.status == RNS.Resource.COMPLETE:
@@ -571,8 +587,10 @@ class LXMPeer:
             self.state    = LXMPeer.IDLE
             self.currently_transferring_messages = None
             self.current_sync_transfer_started   = None
+            self.next_sync_attempt = time.time() + LXMPeer.SYNC_BACKOFF_STEP
 
     def link_established(self, link):
+        self._identify_retries = 0
         self.link.identify(self.router.identity)
         link_establishment_rate = link.get_establishment_rate()
         if link_establishment_rate != None:
@@ -583,6 +601,9 @@ class LXMPeer:
         self.sync()
 
     def link_closed(self, link):
+        if self.state == LXMPeer.LINK_ESTABLISHING and self.last_sync_attempt > self.last_heard:
+            self.alive = False
+        self._identify_retries = 0
         self.link  = None
         self.state = LXMPeer.IDLE
 

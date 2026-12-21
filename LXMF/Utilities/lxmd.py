@@ -155,6 +155,11 @@ def apply_config():
         else:
             active_configuration["static_peers_bypass_sequential"] = True
 
+        if "propagation" in lxmd_config and "static_peers_in_sync_pool" in lxmd_config["propagation"]:
+            active_configuration["static_peers_in_sync_pool"] = lxmd_config["propagation"].as_bool("static_peers_in_sync_pool")
+        else:
+            active_configuration["static_peers_in_sync_pool"] = False
+
         if "propagation" in lxmd_config and "max_inbound_syncs" in lxmd_config["propagation"]:
             active_configuration["max_inbound_syncs"] = max(1, lxmd_config["propagation"].as_int("max_inbound_syncs"))
         else:
@@ -456,6 +461,7 @@ def program_setup(configdir = None, rnsconfigdir = None, run_pn = False, on_inbo
         delivery_limit = active_configuration["delivery_transfer_max_accepted_size"],
         max_peers = active_configuration["max_peers"],
         static_peers = active_configuration["static_peers"],
+        static_peers_in_sync_pool = active_configuration["static_peers_in_sync_pool"],
         from_static_only = active_configuration["from_static_only"],
         pn_stamp_throttle = active_configuration["propagation_stamp_throttle"],
         filter_wan_inbound_by_local_interest = active_configuration["filter_wan_inbound_by_local_interest"],
@@ -1202,6 +1208,13 @@ autopeer_maxdepth = 6
 # whether another batch is already validating.
 
 # static_peers_bypass_sequential = yes
+
+# Opt-in scheduler fairness toggle: when enabled, eligible
+# (non-backed-off) waiting static peers are included in the
+# peer sync selection pool alongside discovered peers.
+# Defaults to no for upstream parity.
+
+# static_peers_in_sync_pool = no
 
 # You can configure how many concurrent inbound
 # propagation sync transfers will be accepted.

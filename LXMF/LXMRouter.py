@@ -57,6 +57,7 @@ class LXMRouter:
     AUTOPEER              = True
     AUTOPEER_MAXDEPTH     = 4
     FASTEST_N_RANDOM_POOL = 2
+    STATIC_PEERS_IN_SYNC_POOL = False
     ROTATION_HEADROOM_PCT = 10
     ROTATION_AR_MAX       = 0.5
 
@@ -127,7 +128,8 @@ class LXMRouter:
                  pn_stamp_throttle=PN_STAMP_THROTTLE, filter_wan_inbound_by_local_interest=False,
                  local_interest_path=None, local_interest_ttl_days=None,
                  filter_wan_exempt_static_peers=True, filter_wan_fail_closed=True,
-                 propagation_link_cost=None, delivery_link_cost=None):
+                 propagation_link_cost=None, delivery_link_cost=None,
+                 static_peers_in_sync_pool=STATIC_PEERS_IN_SYNC_POOL):
 
         random.seed(os.urandom(10))
 
@@ -159,6 +161,7 @@ class LXMRouter:
         self.filter_wan_inbound_by_local_interest = bool(filter_wan_inbound_by_local_interest)
         self.filter_wan_exempt_static_peers = bool(filter_wan_exempt_static_peers)
         self.filter_wan_fail_closed = bool(filter_wan_fail_closed)
+        self.static_peers_in_sync_pool = bool(static_peers_in_sync_pool)
         if local_interest_ttl_days is None:
             self.local_interest_ttl = self.LOCAL_INTEREST_TTL
         else:
@@ -2810,29 +2813,36 @@ class LXMRouter:
                     )
                 )
                 if peer.state == LXMPeer.IDLE and (len(peer.unhandled_messages) > 0 or needs_initial_discovery):
-                    if peer.alive: waiting_peers.append(peer)
+                    ready_for_sync = (not hasattr(peer, "next_sync_attempt")) or time.time() > peer.next_sync_attempt
+                    if peer.alive:
+                        if ready_for_sync: waiting_peers.append(peer)
                     else:
-                        if hasattr(peer, "next_sync_attempt") and time.time() > peer.next_sync_attempt: unresponsive_peers.append(peer)
-                        else: pass # RNS.log("Not adding peer "+str(peer)+" since it is in sync backoff", RNS.LOG_DEBUG)
+                        if ready_for_sync: unresponsive_peers.append(peer)
 
         peer_pool = []
         if len(waiting_peers) > 0:
+            measured_peers = [p for p in waiting_peers if p.sync_transfer_rate > 0]
             fastest_peers = sorted(
-                waiting_peers,
+                measured_peers,
                 key=lambda p: p.sync_transfer_rate,
                 reverse=True
-            )[0:min(LXMRouter.FASTEST_N_RANDOM_POOL, len(waiting_peers))]
+            )[0:min(LXMRouter.FASTEST_N_RANDOM_POOL, len(measured_peers))]
             peer_pool.extend(fastest_peers)
-            
+
             unknown_speed_peers = [p for p in waiting_peers if p.sync_transfer_rate == 0]
             if len(unknown_speed_peers) > 0:
+                unknown_slots = len(fastest_peers) if len(fastest_peers) > 0 else LXMRouter.FASTEST_N_RANDOM_POOL
                 peer_pool.extend(
-                    unknown_speed_peers[
-                        0:min(
-                            len(unknown_speed_peers),
-                            len(fastest_peers)
-                        )]
+                    random.sample(
+                        unknown_speed_peers,
+                        min(len(unknown_speed_peers), unknown_slots)
+                    )
                 )
+
+            if getattr(self, "static_peers_in_sync_pool", False):
+                for p in waiting_peers:
+                    if p.destination_hash in self.static_peers and p not in peer_pool:
+                        peer_pool.append(p)
 
             RNS.log("Selecting peer to sync from "+str(len(waiting_peers))+" waiting peers.", RNS.LOG_DEBUG)
             
