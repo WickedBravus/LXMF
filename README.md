@@ -1,4 +1,4 @@
-# Lightweight Extensible Message Format (LXMF) — Hardened 1.3.2 Fork
+# Lightweight Extensible Message Format (LXMF) — Hardened 1.3.2 Fork, Drop-In Replacement for Pis
 
 > **Upstream Attribution, Licensing, Good-Faith Anti-Flooding Intent & Zero-Training AI Policy:**
 > - **Original Author & Unmodified License:** LXMF was designed and created by **Mark Qvist** ([unsigned.io](https://unsigned.io) / [markqvist/LXMF](https://github.com/markqvist/LXMF)) as part of the [Reticulum Network Stack](https://reticulum.network). This fork preserves Mark Qvist's original [`LICENSE`](./LICENSE) (**Reticulum License**, `Copyright (c) 2020-2026 Mark Qvist`) and `setup.py` attribution **completely unmodified**, with **no relicensing or independent license grant** over upstream LXMF.
