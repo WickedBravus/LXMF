@@ -21,7 +21,7 @@
 ---
 
 ## Why This Fork Exists 
-(TL;DR: It allows a 1GB Ram Raspberry Pi Compute Module 3 to thrive with 16 Peer Depth & 50 Peers in 2 world-wide TCP Interfaces, Avg CPU Usage < 2%)
+(TL;DR: It allows a 1GB Ram Raspberry Pi Compute Module 3 to survive continuous operation with 16 Peer Depth & 50 Peers in 2 world-wide TCP Interfaces, Avg CPU Usage < 2%, and still propagating Offline/Direct/Opportunistic LXMF messages)
 
 During continuous 24/7 operation of `lxmd` Propagation Nodes on resource-constrained ARM hardware (**Raspberry Pi CM3** and **Raspberry Pi 4** gateways deployed across **Location A** and **Location B**, bridging LoRa RF meshes with public TCP backbone hubs such as `rmap.world:4242`), field diagnostics surfaced two distinct classes of failure:
 
