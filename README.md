@@ -23,6 +23,8 @@
 ## Why This Fork Exists 
 (TL;DR: It allows a 1GB Ram Raspberry Pi Compute Module 3 to survive continuous operation with 16 Peer Depth & 50 Peers in 2 world-wide TCP Interfaces, Avg CPU Usage < 2%, and still propagating Offline/Direct/Opportunistic LXMF messages)
 
+P.S: Patches #13, #15, #17, #19 are NOT needed and I created them just to experiment until I realized the issues I was experiencing with dropped links over major TCP Hubs was due to all the other little bugs combined plus one major RNS 1.6.2 but that be completely bypassed by setting propagation_link_cost = 0.0 in LXMF, but since I use AI and I can't create Pull requests I didn't have the guts to bother to RNS/LXMF Contributors and just quietly tried to get this working for *my* needs. 
+
 During continuous 24/7 operation of `lxmd` Propagation Nodes on resource-constrained ARM hardware (**Raspberry Pi CM3** and **Raspberry Pi 4** gateways deployed across **Location A** and **Location B**, bridging LoRa RF meshes with public TCP backbone hubs such as `rmap.world:4242`), field diagnostics surfaced two distinct classes of failure:
 
 1. **Batch 1 — Core Propagation Sync, Accounting, Validation & Cold-Boot Defects (Bugs #1–#9 + `SIGHUP` Feature #10):** Recurring peer link leaks, permanent cold-boot static-peer sync deadlocks, bypassed `max_inbound_syncs` limits during catch-up, false `Unreachable` peer states, malformed payload crashes, unbounded link-cache growth, and zero-downtime `SIGHUP` re-announce.
