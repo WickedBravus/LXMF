@@ -82,6 +82,8 @@ class LXMRouter:
     LOCAL_INTEREST_TTL              = 180*24*60*60
     LOCAL_INTEREST_MAX              = 4096
     LOCAL_PROPAGATION_PEERS_MAX     = 512
+    INVALID_KEY_COOLDOWN            = 24*60*60
+    INVALID_KEY_COOLDOWN_MAX        = 512
     INTERFACE_MODE_CACHE_TTL        = 60
     INTERFACE_MODE_MISS_COOLDOWN    = 5
 
@@ -243,6 +245,8 @@ class LXMRouter:
         self.local_interest_destinations = OrderedDict()
         self.local_propagation_peers_lock = threading.Lock()
         self.local_propagation_peers = OrderedDict()
+        self.invalid_key_cooldown_lock = threading.Lock()
+        self.invalid_key_cooldown = OrderedDict()
         self._interface_mode_cache_lock = threading.Lock()
         self._interface_mode_cache = {}
         self._interface_mode_cache_updated = 0.0
@@ -1142,7 +1146,7 @@ class LXMRouter:
 
     def message_storage_size(self):
         if self.propagation_node:
-            return sum(self._entry_allocated_size(self.propagation_entries[f]) for f in self.propagation_entries)
+            return sum(self._entry_allocated_size(entry) for entry in list(self.propagation_entries.values()))
         else:
             return None
 
@@ -1259,6 +1263,7 @@ class LXMRouter:
                 else:
                     self.peers[data].next_sync_attempt = 0
                     self.peers[data].sync_backoff = 0
+                    self.peers[data]._invalid_key_retries = 0
                     self.peers[data].sync()
                     return True
 
@@ -1645,8 +1650,7 @@ class LXMRouter:
         # Check and remove expired messages
         now = time.time()
         removed_entries = {}
-        for transient_id in self.propagation_entries.copy():
-            entry       = self.propagation_entries[transient_id]
+        for transient_id, entry in list(self.propagation_entries.items()):
             filepath    = entry[1]
             stamp_value = entry[6]
             filename    = os.path.split(filepath)[-1]
@@ -1665,7 +1669,7 @@ class LXMRouter:
         for transient_id in removed_entries:
             try:
                 filepath = removed_entries[transient_id]
-                self.propagation_entries.pop(transient_id)
+                self.propagation_entries.pop(transient_id, None)
                 if os.path.isfile(filepath):
                         os.unlink(filepath)
                 removed_count += 1
@@ -1685,12 +1689,15 @@ class LXMRouter:
                     bytes_cleaned = 0
 
                     weighted_entries = []
-                    for transient_id in self.propagation_entries.copy():
-                        weighted_entries.append([
-                            self.propagation_entries[transient_id],
-                            self.get_weight(transient_id),
-                            transient_id
-                        ])
+                    for transient_id, entry in list(self.propagation_entries.items()):
+                        try:
+                            weighted_entries.append([
+                                entry,
+                                self.get_weight(transient_id),
+                                transient_id
+                            ])
+                        except KeyError:
+                            continue
 
                     weighted_entries.sort(key=lambda we: we[1], reverse=True)
 
@@ -1705,7 +1712,7 @@ class LXMRouter:
                             if os.path.isfile(filepath):
                                 os.unlink(filepath)
                             
-                            self.propagation_entries.pop(transient_id)
+                            self.propagation_entries.pop(transient_id, None)
                             cleaned_size = self._entry_allocated_size(entry)
                             bytes_cleaned += cleaned_size
 
@@ -2662,6 +2669,37 @@ class LXMRouter:
     ### Peer Sync & Propagation ###########################
     #######################################################
 
+    def note_invalid_key_peer(self, destination_hash, metadata=None, peering_cost=None):
+        lock = getattr(self, "invalid_key_cooldown_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self.invalid_key_cooldown_lock = lock
+        with lock:
+            if not hasattr(self, "invalid_key_cooldown") or self.invalid_key_cooldown is None:
+                self.invalid_key_cooldown = OrderedDict()
+            self.invalid_key_cooldown[destination_hash] = (time.time() + self.INVALID_KEY_COOLDOWN, metadata, peering_cost)
+            self.invalid_key_cooldown.move_to_end(destination_hash)
+            while len(self.invalid_key_cooldown) > self.INVALID_KEY_COOLDOWN_MAX:
+                self.invalid_key_cooldown.popitem(last=False)
+
+    def _is_invalid_key_cooled_down(self, destination_hash, metadata=None, peering_cost=None):
+        lock = getattr(self, "invalid_key_cooldown_lock", None)
+        cooldowns = getattr(self, "invalid_key_cooldown", None)
+        if not cooldowns:
+            return False
+        if lock is None:
+            lock = threading.Lock()
+            self.invalid_key_cooldown_lock = lock
+        with lock:
+            entry = cooldowns.get(destination_hash)
+            if entry is None:
+                return False
+            expiry, prev_metadata, prev_cost = entry
+            if time.time() >= expiry or metadata != prev_metadata or peering_cost != prev_cost:
+                cooldowns.pop(destination_hash, None)
+                return False
+            return True
+
     def peer(self, destination_hash, timestamp, propagation_transfer_limit, propagation_sync_limit, propagation_stamp_cost, propagation_stamp_cost_flexibility, peering_cost, metadata):
         if peering_cost > self.max_peering_cost:
             if destination_hash in self.peers:
@@ -2676,10 +2714,14 @@ class LXMRouter:
                 if timestamp > peer.peering_timebase:
                     if peer.identity == None or peer.destination == None:
                         peer.resolve_identity()
+                    config_changed = (peering_cost != peer.peering_cost or metadata != peer.metadata)
+                    if config_changed:
+                        peer._invalid_key_retries = 0
                     peer.alive = True
                     peer.metadata = metadata
                     peer.sync_backoff = 0
-                    peer.next_sync_attempt = 0
+                    if getattr(peer, "_invalid_key_retries", 0) == 0:
+                        peer.next_sync_attempt = 0
                     peer.peering_timebase = timestamp
                     peer.last_heard = time.time()
                     peer.propagation_stamp_cost = propagation_stamp_cost
@@ -2692,6 +2734,10 @@ class LXMRouter:
                     RNS.log(f"Peering config updated for {RNS.prettyhexrep(destination_hash)}", RNS.LOG_VERBOSE)
                 
             else:
+                if destination_hash not in self.static_peers and self._is_invalid_key_cooled_down(destination_hash, metadata, peering_cost):
+                    RNS.log(f"Not peering with {RNS.prettyhexrep(destination_hash)}, peer is in invalid-key cooldown", RNS.LOG_DEBUG)
+                    return
+
                 if len(self.peers) >= self.max_peers: RNS.log(f"Max peers reached, not peering with {RNS.prettyhexrep(destination_hash)}", RNS.LOG_DEBUG)
                 else:
                     peer = LXMPeer(self, destination_hash, sync_strategy=self.default_sync_strategy)

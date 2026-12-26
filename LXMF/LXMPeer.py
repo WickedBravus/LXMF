@@ -42,8 +42,10 @@ class LXMPeer:
     # link fails to establish, add this
     # amount off time to wait before the
     # next sync is attempted.
-    SYNC_BACKOFF_STEP    = 12*60
-    MAX_IDENTIFY_RETRIES = 2
+    SYNC_BACKOFF_STEP              = 12*60
+    MAX_IDENTIFY_RETRIES           = 2
+    MAX_INVALID_KEY_RETRIES        = 2
+    INVALID_KEY_STATIC_BACKOFF_MAX = 6*60*60
 
     # How long to wait for an answer to
     # peer path requests before deferring
@@ -216,6 +218,7 @@ class LXMPeer:
 
         self.last_offer = []
         self._identify_retries = 0
+        self._invalid_key_retries = 0
         
         self.router = router
         self.destination_hash = destination_hash
@@ -456,11 +459,28 @@ class LXMPeer:
                 return
 
             elif response == LXMPeer.ERROR_INVALID_KEY:
-                RNS.log("Remote indicated that peering key was invalid, clearing key and aborting sync", RNS.LOG_VERBOSE)
                 self.peering_key = None
                 if self.link != None: self.link.teardown()
                 self.link  = None
                 self.state = LXMPeer.IDLE
+                self._invalid_key_retries = getattr(self, "_invalid_key_retries", 0) + 1
+                if self._invalid_key_retries >= LXMPeer.MAX_INVALID_KEY_RETRIES:
+                    if self.destination_hash not in self.router.static_peers:
+                        cooldown = getattr(self.router, "INVALID_KEY_COOLDOWN", 24*60*60)
+                        RNS.log(f"Peer {self} rejected peering key {self._invalid_key_retries} consecutive times (ERROR_INVALID_KEY), breaking peering and cooling down for {RNS.prettytime(cooldown)}", RNS.LOG_WARNING)
+                        if hasattr(self.router, "note_invalid_key_peer"):
+                            self.router.note_invalid_key_peer(self.destination_hash, self.metadata, self.peering_cost)
+                        self.router.unpeer(self.destination_hash)
+                    else:
+                        backoff = min(
+                            LXMPeer.SYNC_BACKOFF_STEP * (1 << min(self._invalid_key_retries - 1, 5)),
+                            LXMPeer.INVALID_KEY_STATIC_BACKOFF_MAX
+                        )
+                        RNS.log(f"Static peer {self} rejected peering key {self._invalid_key_retries} consecutive times (ERROR_INVALID_KEY), backing off for {RNS.prettytime(backoff)}", RNS.LOG_WARNING)
+                        self.next_sync_attempt = time.time() + backoff
+                    return
+
+                RNS.log("Remote indicated that peering key was invalid, clearing key and aborting sync", RNS.LOG_VERBOSE)
                 self.next_sync_attempt = time.time() + LXMPeer.SYNC_BACKOFF_STEP
                 return
 
@@ -473,6 +493,7 @@ class LXMPeer:
                 return
 
             elif response is False:
+                self._invalid_key_retries = 0
                 # Peer already has all advertised messages
                 for transient_id in self.last_offer:
                     if transient_id in self.unhandled_messages:
@@ -480,12 +501,14 @@ class LXMPeer:
                         self.remove_unhandled_message(transient_id)
 
             elif response is True:
+                self._invalid_key_retries = 0
                 # Peer wants all advertised messages
                 for transient_id in self.last_offer:
                     wanted_messages.append(self.router.propagation_entries[transient_id])
                     wanted_message_ids.append(transient_id)
 
             elif type(response) == list:
+                self._invalid_key_retries = 0
                 # Peer wants some advertised messages
                 for transient_id in self.last_offer.copy():
                     # If the peer did not want the message, it has

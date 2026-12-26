@@ -349,6 +349,204 @@ class TestPeerSyncFixes(unittest.TestCase):
         self.assertIn("static_peers_in_sync_pool", lxmd_util.__default_lxmd_config__)
         self.assertFalse(LXMRouter.STATIC_PEERS_IN_SYNC_POOL)
 
+    def test_error_invalid_key_caps_retries_unpeers_discovered_and_cools_down(self):
+        import RNS.Stamps as Stamps
+        import LXMF.LXStamper as LXStamper
+        from LXMF.LXMF import PN_META_IMPL_NAME, PN_META_VERSION
+
+        router = _make_stub_router(self._tmpdir.name)
+        router.max_peering_cost = 24.0
+        router.default_sync_strategy = LXMPeer.STRATEGY_PERSISTENT
+
+        peer_id = RNS.Identity(create_keys=True)
+        peer_hash = RNS.Destination.hash_from_name_and_identity("lxmf.propagation", peer_id)
+        key_material = peer_id.hash + router.identity.hash
+
+        # Simulate legacy lxmd 1.2.1 peer that only validates 25-round expanded workblocks
+        def legacy_121_validate(peering_id, peering_key, target_cost):
+            wb = Stamps.stamp_workblock(peering_id, expand_rounds=LXStamper.WORKBLOCK_EXPAND_ROUNDS_PEERING_LEGACY)
+            return Stamps.stamp_valid(peering_key, target_cost, wb)
+
+        meta_121 = {PN_META_IMPL_NAME: b"lxmd", PN_META_VERSION: b"1.2.1"}
+        with mock.patch.object(RNS.Identity, "recall", return_value=peer_id):
+            router.peer(peer_hash, int(time.time()), 256, 10240, 16.0, 3.0, 4.0, meta_121)
+
+        peer = router.peers[peer_hash]
+        tid = b"\xab" * 32
+        router.propagation_entries[tid] = [peer_hash, "/dev/null", time.time(), 256, [], [peer_hash], 24.0, 4096]
+
+        key_gens = 0
+        orig_gen = peer.generate_peering_key
+
+        def tracked_gen():
+            nonlocal key_gens
+            key_gens += 1
+            return orig_gen()
+
+        peer.generate_peering_key = tracked_gen
+        links = []
+        warnings = []
+
+        def fake_log(msg, level=RNS.LOG_NOTICE):
+            if level == RNS.LOG_WARNING:
+                warnings.append(msg)
+
+        with mock.patch.object(RNS.Transport, "has_path", return_value=True), \
+             mock.patch.object(RNS.Identity, "recall", return_value=peer_id), \
+             mock.patch.object(RNS, "Link", side_effect=lambda d, established_callback=None, closed_callback=None: (links.append(_FakeLink(d, established_callback, closed_callback)) or links[-1])), \
+             mock.patch.object(RNS, "log", side_effect=fake_log):
+            for _ in range(5):
+                if peer_hash not in router.peers:
+                    break
+                peer.next_sync_attempt = 0
+                if not peer.peering_key_ready():
+                    peer.generate_peering_key()
+                peer.sync()
+                lk = links[-1]
+                peer.link_established(lk)
+                _, offer, resp_cb, _ = lk.requests.pop(0)
+                ok = legacy_121_validate(key_material, offer[0], 4.0)
+                self.assertFalse(ok)
+                resp_cb(SimpleNamespace(response=LXMPeer.ERROR_INVALID_KEY))
+
+        # Capped at MAX_INVALID_KEY_RETRIES (2): unpeered and slot freed, not looping 5x
+        self.assertEqual(key_gens, LXMPeer.MAX_INVALID_KEY_RETRIES)
+        self.assertNotIn(peer_hash, router.peers)
+        self.assertTrue(any("ERROR_INVALID_KEY" in w for w in warnings), f"Expected warning, got {warnings}")
+
+        # Re-announcing unchanged 1.2.1 metadata/cost stays cooled down (autopeer skips it)
+        with mock.patch.object(RNS.Identity, "recall", return_value=peer_id):
+            router.peer(peer_hash, int(time.time()) + 60, 256, 10240, 16.0, 3.0, 4.0, meta_121)
+        self.assertNotIn(peer_hash, router.peers)
+
+        # Upgrading peer metadata (e.g. 1.2.1 -> 1.3.2) clears cooldown immediately
+        meta_132 = {PN_META_IMPL_NAME: b"lxmd", PN_META_VERSION: b"1.3.2"}
+        with mock.patch.object(RNS.Identity, "recall", return_value=peer_id):
+            router.peer(peer_hash, int(time.time()) + 120, 256, 10240, 16.0, 3.0, 4.0, meta_132)
+        self.assertIn(peer_hash, router.peers)
+
+    def test_error_invalid_key_cooldown_bounded_and_expires(self):
+        router = _make_stub_router(self._tmpdir.name)
+        router.max_peering_cost = 24.0
+        router.default_sync_strategy = LXMPeer.STRATEGY_PERSISTENT
+
+        # Verify bounded LRU eviction at INVALID_KEY_COOLDOWN_MAX
+        for i in range(LXMRouter.INVALID_KEY_COOLDOWN_MAX + 15):
+            h = i.to_bytes(16, "big")
+            router.note_invalid_key_peer(h, {1: b"1.2.1"}, 18.0)
+        self.assertEqual(len(router.invalid_key_cooldown), LXMRouter.INVALID_KEY_COOLDOWN_MAX)
+        self.assertNotIn((0).to_bytes(16, "big"), router.invalid_key_cooldown)
+
+        # Verify natural expiry clears entry
+        h_exp = b"\xee" * 16
+        router.note_invalid_key_peer(h_exp, {1: b"1.2.1"}, 18.0)
+        self.assertTrue(router._is_invalid_key_cooled_down(h_exp, {1: b"1.2.1"}, 18.0))
+        router.invalid_key_cooldown[h_exp] = (time.time() - 1, {1: b"1.2.1"}, 18.0)
+        self.assertFalse(router._is_invalid_key_cooled_down(h_exp, {1: b"1.2.1"}, 18.0))
+        self.assertNotIn(h_exp, router.invalid_key_cooldown)
+
+    def test_error_invalid_key_static_peer_exponential_backoff_and_benign_recovery(self):
+        static_h = b"\x55" * 16
+        router = _make_stub_router(self._tmpdir.name, static_peers=[static_h])
+        router.max_peering_cost = 24.0
+        peer = _make_stub_peer(router, static_h, str_rate=0, alive=True, unhandled=4)
+        peer.peering_cost = 18.0
+        peer.metadata = {1: b"1.2.1"}
+        links = []
+
+        with mock.patch.object(RNS.Transport, "has_path", return_value=True), \
+             mock.patch.object(RNS, "Link", side_effect=lambda d, established_callback=None, closed_callback=None: (links.append(_FakeLink(d, established_callback, closed_callback)) or links[-1])):
+            delays = []
+            for _ in range(3):
+                peer.next_sync_attempt = 0
+                peer.peering_key = [b"\x01" * 32, 24.0]
+                peer.sync()
+                lk = links[-1]
+                peer.link_established(lk)
+                _, _, resp_cb, _ = lk.requests.pop(0)
+                t0 = time.time()
+                resp_cb(SimpleNamespace(response=LXMPeer.ERROR_INVALID_KEY))
+                delays.append(peer.next_sync_attempt - t0)
+
+        # Static peer stays peered, with escalating backoff (12m -> 24m -> 48m)
+        self.assertIn(static_h, router.peers)
+        self.assertAlmostEqual(delays[0], LXMPeer.SYNC_BACKOFF_STEP, delta=5)
+        self.assertAlmostEqual(delays[1], LXMPeer.SYNC_BACKOFF_STEP * 2, delta=5)
+        self.assertAlmostEqual(delays[2], LXMPeer.SYNC_BACKOFF_STEP * 4, delta=5)
+
+        # Unchanged periodic announce does NOT wipe static peer's invalid-key backoff
+        saved_next = peer.next_sync_attempt
+        router.peer(static_h, int(time.time()) + 10, 256, 10240, 16.0, 3.0, 18.0, {1: b"1.2.1"})
+        self.assertEqual(peer.next_sync_attempt, saved_next)
+
+        # Config/version change resets _invalid_key_retries and clears backoff
+        router.peer(static_h, int(time.time()) + 20, 256, 10240, 16.0, 3.0, 18.0, {1: b"1.3.2"})
+        self.assertEqual(peer._invalid_key_retries, 0)
+        self.assertEqual(peer.next_sync_attempt, 0)
+
+        # Benign single ERROR_INVALID_KEY followed by accepted offer resets retry counter
+        peer2 = _make_stub_peer(router, b"\x66" * 16, str_rate=0, alive=True, unhandled=4)
+        with mock.patch.object(RNS.Transport, "has_path", return_value=True), \
+             mock.patch.object(RNS, "Link", side_effect=lambda d, established_callback=None, closed_callback=None: (links.append(_FakeLink(d, established_callback, closed_callback)) or links[-1])):
+            peer2.sync()
+            lk = links[-1]
+            peer2.link_established(lk)
+            _, _, cb1, _ = lk.requests.pop(0)
+            cb1(SimpleNamespace(response=LXMPeer.ERROR_INVALID_KEY))
+            self.assertEqual(peer2._invalid_key_retries, 1)
+            self.assertIn(peer2.destination_hash, router.peers)
+
+            peer2.next_sync_attempt = 0
+            peer2.peering_key = [b"\x02" * 32, 24.0]
+            peer2.sync()
+            lk2 = links[-1]
+            peer2.link_established(lk2)
+            _, _, cb2, _ = lk2.requests.pop(0)
+            cb2(SimpleNamespace(response=False))
+            self.assertEqual(peer2._invalid_key_retries, 0)
+
+    def test_message_storage_size_and_clean_message_store_concurrent_mutation_safe(self):
+        import sys
+
+        prev_interval = sys.getswitchinterval()
+        sys.setswitchinterval(0.0001)
+        try:
+            router = _make_stub_router(self._tmpdir.name)
+            router.message_storage_limit = 64 * 1000 * 1000
+            now = time.time()
+            for i in range(8000):
+                tid = i.to_bytes(32, "big")
+                fp = os.path.join(self._tmpdir.name, f"{tid.hex()}_{now}_24.0")
+                router.propagation_entries[tid] = [b"\x00" * 16, fp, now, 512, [], [], 24.0, 4096]
+
+            stop = threading.Event()
+            errors = []
+
+            def writer():
+                n = 8000
+                while not stop.is_set() and n < 24000:
+                    tid = n.to_bytes(32, "big")
+                    fp = os.path.join(self._tmpdir.name, f"{tid.hex()}_{now}_24.0")
+                    router.propagation_entries[tid] = [b"\x00" * 16, fp, now, 512, [], [], 24.0, 4096]
+                    n += 1
+
+            t = threading.Thread(target=writer, daemon=True)
+            t.start()
+            try:
+                for _ in range(30):
+                    sz = router.message_storage_size()
+                    self.assertGreater(sz, 0)
+                router.clean_message_store()
+            except RuntimeError as e:
+                errors.append(str(e))
+            finally:
+                stop.set()
+                t.join(timeout=2)
+
+            self.assertEqual(errors, [], f"Unexpected concurrent mutation RuntimeError: {errors}")
+        finally:
+            sys.setswitchinterval(prev_interval)
+
 
 if __name__ == "__main__":
     unittest.main()
